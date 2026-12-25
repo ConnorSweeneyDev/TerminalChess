@@ -118,6 +118,21 @@ namespace bridge
     return true;
   }
 
+  bool engine::evaluate(const std::string &initial_fen, const std::vector<std::string> &moves,
+                        const std::chrono::milliseconds time,
+                        std::function<void(const report &)> on_report, std::function<void()> on_end)
+  {
+    stop();
+    state->on_report = std::move(on_report);
+    state->on_move = [end = std::move(on_end)](const std::string &) { end(); };
+    if (state->stockfish.set_position(initial_fen, moves).has_value()) return false;
+    Stockfish::Search::LimitsType limits{};
+    limits.startTime = Stockfish::now();
+    limits.movetime = time.count();
+    state->stockfish.go(limits);
+    return true;
+  }
+
   void engine::stop()
   {
     state->stockfish.stop();

@@ -4,6 +4,8 @@
 
 #include <ftxui/dom/elements.hpp>
 
+#include "review.hpp"
+
 struct board_options
 {
   // As in board_view.
@@ -11,6 +13,8 @@ struct board_options
   // The squares of the last move, or -1.
   int from{-1};
   int to{-1};
+  // How good the last move was, which decides the colour of its squares.
+  review::judgement judgement{review::judgement::good};
   bool is_flipped{};
   // The height of a square in rows; its width is twice that, or three columns for the smallest size of one row.
   int square_rows{1};

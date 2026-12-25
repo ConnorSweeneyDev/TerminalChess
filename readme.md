@@ -26,12 +26,18 @@ a pawn and `B` a bishop. Left, Right, Home and End step through the moves.
 | Ctrl+C | Play against the computer |
 | Ctrl+B | Go back to an empty analysis board; a game being played goes on, and can be opened again with Ctrl+G |
 | Ctrl+F | Flip the board |
-| Ctrl+A | Toggle the analysis of Stockfish on the current board |
+| Ctrl+E | Toggle the live engine, which shows the best lines on the current board |
+| Ctrl+A | Analyse all moves that have been played so far |
 | Ctrl+R twice | Resign, or abort before both sides have moved |
 | Ctrl+D | Offer or accept a draw |
 | Ctrl+Q | Quit |
 
 Panels close with Esc or the key that opened them. When an opponent has left for long enough, Enter claims the win.
+
+The analysis of a game spends between 0.25 and 300 seconds on each move, where longer is more accurate. It shows the
+accuracy, average centipawn loss and bad moves of both players, and marks inaccuracies (`?!`), mistakes (`?`) and
+blunders (`??`) in the list of moves and on the board. It runs locally with the formulas of Lichess, although the
+results differ slightly as the evaluations are not the same. Closing its panel lets it continue in the background.
 
 Lichess only pairs apps with strangers for games of 8 minutes or longer, and lets them play invited games of 3 minutes
 or longer, counting 40 seconds per second of increment.

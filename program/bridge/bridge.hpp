@@ -46,6 +46,11 @@ namespace bridge
     bool choose_move(const std::string &initial_fen, const std::vector<std::string> &moves,
                      const std::optional<int> &elo, const std::chrono::milliseconds time,
                      std::function<void(const std::string &)> on_move);
+    // Stops any current search, and evaluates the position after some moves for a certain time. Both callbacks run on
+    // a Stockfish thread, and the last one is also called when this is stopped early.
+    bool evaluate(const std::string &initial_fen, const std::vector<std::string> &moves,
+                  const std::chrono::milliseconds time, std::function<void(const report &)> on_report,
+                  std::function<void()> on_end);
     // Blocks until the current search has ended, after which its callback will not be called again.
     void stop();
 

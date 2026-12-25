@@ -33,14 +33,28 @@ namespace
   { return {color.red * factor, color.green * factor, color.blue * factor}; }
   ftxui::Color to_color(const rgb &color)
   {
-    const auto convert{[](const float value) { return static_cast<std::uint8_t>(std::lround(value)); }};
+    // Brightened colours can exceed the maximum.
+    const auto convert{[](const float value)
+                       { return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 255.0F))); }};
     return ftxui::Color::RGB(convert(color.red), convert(color.green), convert(color.blue));
   }
 
   constexpr rgb light_square{146, 146, 146};
   constexpr rgb dark_square{90, 90, 90};
-  constexpr rgb light_highlight{158, 156, 96};
-  constexpr rgb dark_highlight{112, 110, 56};
+  constexpr rgb light_highlight{120, 146, 168};
+  constexpr rgb dark_highlight{68, 94, 116};
+
+  // The colour of the squares of the last move.
+  rgb highlight(const review::judgement judgement, const bool is_light)
+  {
+    switch (judgement)
+    {
+      case review::judgement::inaccuracy: return is_light ? rgb{181, 174, 81} : rgb{130, 123, 44};
+      case review::judgement::mistake: return is_light ? rgb{180, 128, 88} : rgb{129, 82, 50};
+      case review::judgement::blunder: return is_light ? rgb{172, 98, 103} : rgb{120, 58, 64};
+      default: return is_light ? light_highlight : dark_highlight;
+    }
+  }
   constexpr rgb white_fill{250, 240, 220};
   constexpr rgb black_fill{28, 28, 28};
 
@@ -595,7 +609,7 @@ namespace
       const auto piece{options.pieces.at(static_cast<std::size_t>(index))};
       const auto is_light{(rank + file) % 2 == 1};
       const auto is_highlighted{index == options.from || index == options.to};
-      const auto &square{is_highlighted ? (is_light ? light_highlight : dark_highlight)
+      const auto &square{is_highlighted ? highlight(options.judgement, is_light)
                                         : (is_light ? light_square : dark_square)};
       const auto background{to_color(square)};
       const auto use_letters{options.square_rows < smallest_drawn_square};

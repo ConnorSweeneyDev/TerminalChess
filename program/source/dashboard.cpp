@@ -40,6 +40,8 @@
 #include "move_input.hpp"
 #include "position.hpp"
 #include "practice_engine.hpp"
+#include "review.hpp"
+#include "reviewer.hpp"
 #include "session.hpp"
 #include "terminal.hpp"
 
@@ -62,6 +64,17 @@ namespace
   constexpr std::chrono::seconds refresh_interval{60};
   // Replies in puzzles are known in advance, but would be hard to follow if they were instant.
   constexpr std::chrono::milliseconds reply_delay{400};
+  // How long the analysis of a game can spend on each move, in steps of 10 seconds from there on.
+  constexpr auto review_times{[]
+                              {
+                                using std::chrono::milliseconds;
+                                std::array<milliseconds, 36> times{milliseconds{250},  milliseconds{500},
+                                                                   milliseconds{1000}, milliseconds{2000},
+                                                                   milliseconds{3000}, milliseconds{5000}};
+                                for (std::size_t index{6}; index < times.size(); ++index)
+                                  times.at(index) = std::chrono::seconds{10} * (index - 5);
+                                return times;
+                              }()};
   // How close to the end of the list the selection can get before older games are fetched.
   constexpr std::size_t load_margin{25};
 
@@ -70,11 +83,15 @@ namespace
   Color panel_color() { return Color::RGB(38, 38, 38); }
   Color selection_color() { return Color::RGB(66, 66, 66); }
   // A brighter version of the squares of the last move.
-  Color accent_color() { return Color::RGB(186, 184, 122); }
+  Color accent_color() { return Color::RGB(120, 180, 225); }
   Color text_color() { return Color::RGB(214, 214, 214); }
   Color faint_color() { return Color::RGB(128, 128, 128); }
   Color win_color() { return Color::RGB(130, 180, 120); }
   Color loss_color() { return Color::RGB(210, 110, 100); }
+  // Brighter versions of the squares of such moves.
+  Color inaccuracy_color() { return Color::RGB(246, 232, 60); }
+  Color mistake_color() { return Color::RGB(236, 134, 52); }
+  Color blunder_color() { return Color::RGB(226, 72, 78); }
 
   Element faint(const std::string &content) { return text(content) | color(faint_color()); }
 
@@ -147,6 +164,14 @@ namespace
     if (seconds < 10) return std::format("0:0{}.{}", seconds, remaining % 1000 / 100);
     if (seconds < 3600) return std::format("{}:{:02}", seconds / 60, seconds % 60);
     return std::format("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+  }
+
+  std::string format_duration(const std::chrono::seconds duration)
+  {
+    const auto seconds{duration.count()};
+    if (seconds < 60) return std::format("{}s", seconds);
+    if (seconds < 3600) return std::format("{}m {:02}s", seconds / 60, seconds % 60);
+    return std::format("{}h {:02}m", seconds / 3600, seconds / 60 % 60);
   }
 
   // Reads minutes and seconds of increment from text such as 10+5 or 10.
@@ -316,7 +341,7 @@ namespace
                {
                  if (!is_redrawing.exchange(true)) screen.PostEvent(Event::Custom);
                }},
-        engine{redraw}, practice{redraw}, tokens{redraw}, account{client, redraw}, events{client, redraw}, seeks{client, redraw}, invites{client, redraw},
+        engine{redraw}, practice{redraw}, game_reviewer{redraw}, tokens{redraw}, account{client, redraw}, events{client, redraw}, seeks{client, redraw}, invites{client, redraw},
         computer_games{client, redraw}, puzzles{client, redraw},
         live{client, redraw}, actions{client, redraw}, ticks{redraw}
     {
@@ -338,7 +363,7 @@ namespace
 
   private:
     enum class source { analysis, finished, live, practice, puzzle };
-    enum class panel { none, info, games, live, practice, puzzle, token };
+    enum class panel { none, info, games, live, practice, puzzle, token, review };
     enum puzzle_row { theme_row, difficulty_row, puzzle_mode_row, puzzle_row_count };
     enum class side { random, white, black };
     enum practice_row { opponent_row, strength_row, side_row, practice_row_count };
@@ -366,6 +391,7 @@ namespace
     void leave()
     {
       practice.cancel();
+      game_reviewer.cancel();
       is_puzzle_wanted = false;
       reply_at.reset();
     }
@@ -579,6 +605,32 @@ namespace
     {
       const auto is_active{is_engine_enabled && board.has_legal_moves && can_analyse()};
       engine.analyse(is_active ? std::optional{moves.current().fen} : std::nullopt);
+    }
+
+    // ---- Analysis ----
+
+    const std::vector<position> &main_line() const { return moves.all_lines().front().positions; }
+
+    // Why there is nothing to analyse, or empty if there is.
+    std::string review_obstacle() const
+    {
+      if (!can_analyse() && !game.variant.empty()) return "This variant is not supported";
+      return main_line().size() < 2 ? "There are no moves to analyse" : "";
+    }
+
+    static review::judgement judgement_at(const review::summary *const summary, const std::size_t index)
+    {
+      // Moves can have been played since.
+      return summary && index < summary->judgements.size() ? summary->judgements.at(index) : review::judgement::good;
+    }
+
+    // How good the move that led to the current position was, if that is known.
+    review::judgement current_judgement() const
+    {
+      const auto state{game_reviewer.snapshot()};
+      // The current position is always on the last line, so any other line means that it is on a branch.
+      if (moves.all_lines().size() > 1 || !state.covers_start_of(main_line())) return review::judgement::good;
+      return judgement_at(state.summary.get(), moves.index());
     }
 
     // ---- News from other threads ----
@@ -867,6 +919,11 @@ namespace
       form_selected = find_row;
       link_text.clear();
       is_time_untouched = true;
+      if (next == panel::review)
+      {
+        const auto state{game_reviewer.snapshot()};
+        is_choosing_review = !state.covers(main_line()) && !(state.is_running() && state.covers_start_of(main_line()));
+      }
       if (next == panel::games)
       {
         selected = 0;
@@ -927,11 +984,12 @@ namespace
       // Terminals cannot tell Ctrl+I and Tab apart.
       for (const auto &[key, target] : {std::pair{Event::Tab, panel::info}, std::pair{Event::CtrlG, panel::games},
                                         std::pair{Event::CtrlL, panel::live}, std::pair{Event::CtrlC, panel::practice},
-                                        std::pair{Event::CtrlP, panel::puzzle}})
+                                        std::pair{Event::CtrlP, panel::puzzle}, std::pair{Event::CtrlA, panel::review}})
         if (event == key)
         {
-          // Only the computer can be played without an account.
-          const auto next{needs_token && target != panel::practice ? panel::token : target};
+          // Only the computer and the analysis can be used without an account.
+          const auto needs_account{target != panel::practice && target != panel::review};
+          const auto next{needs_token && needs_account ? panel::token : target};
           const auto is_closing{opened == next};
           if (opened != panel::none) close();
           if (!is_closing) open(next);
@@ -952,6 +1010,7 @@ namespace
         case panel::practice: return handle_practice(event);
         case panel::puzzle: return handle_puzzle(event);
         case panel::token: return handle_token(event);
+        case panel::review: return handle_review(event);
         default: return handle_board(event);
       }
     }
@@ -966,7 +1025,7 @@ namespace
         offer_draw();
       else if (event == Event::CtrlF)
         is_flipped = !is_flipped;
-      else if (event == Event::CtrlA)
+      else if (event == Event::CtrlE)
       {
         is_engine_enabled = !is_engine_enabled;
         update_engine();
@@ -1109,6 +1168,32 @@ namespace
       return true;
     }
 
+    bool handle_review(const Event &event)
+    {
+      if (!is_choosing_review)
+      {
+        const auto is_running{game_reviewer.snapshot().is_running()};
+        if (is_running && (event == Event::Backspace || event == Event::Delete))
+          game_reviewer.cancel();
+        else if (is_running || event != Event::Return)
+          return true;
+        is_choosing_review = true;
+      }
+      else if (!review_obstacle().empty())
+        return true;
+      else if (event == Event::Return)
+      {
+        // This goes on in the background if the panel is closed.
+        game_reviewer.start(main_line(), review_times.at(review_time));
+        is_choosing_review = false;
+      }
+      else if (event == Event::ArrowRight || event == Event::Character(' '))
+        review_time = std::min(review_time + 1, review_times.size() - 1);
+      else if (event == Event::ArrowLeft && review_time > 0)
+        --review_time;
+      return true;
+    }
+
     bool handle_token(const Event &event)
     {
       if (tokens.snapshot().is_checking) return true;
@@ -1243,7 +1328,8 @@ namespace
           hbox({
             vbox({
               render_player(is_flipped),
-              board_element({board.pieces, square_index(last_move, 0), square_index(last_move, 2), is_flipped, square}),
+              board_element({board.pieces, square_index(last_move, 0), square_index(last_move, 2), current_judgement(),
+                             is_flipped, square}),
               render_player(!is_flipped),
               filler(),
             }) | ftxui::size(WIDTH, EQUAL, width),
@@ -1271,9 +1357,10 @@ namespace
         {"Live", true},
         {"Puzzle", true},
         {"Computer", true},
+        {"Analyse", true},
         {"Board", is_board},
         {"Flip", is_board},
-        {"Analyse", is_board},
+        {"Engine", is_board},
         {"Resign", (is_live || is_practice || is_puzzle) && is_board},
         {"Draw", is_live && is_board},
         {"Quit", true},
@@ -1362,6 +1449,9 @@ namespace
             std::chrono::duration_cast<std::chrono::seconds>(*live_status.claim_at - clock::now()).count() + 1));
       }
       if (shown == source::practice && !is_user_turn()) return faint(" Stockfish is thinking");
+      if (const auto state{game_reviewer.snapshot()}; state.is_running())
+        return faint(std::format(" Analysing move {} of {}", std::max<std::size_t>(state.evaluated, 1) - 1,
+                                 state.positions->size() - 1));
       if (shown == source::puzzle) return render_puzzle_status();
       if (invites.snapshot().is_waiting()) return faint(" Waiting for your friend, ^L shows the invite");
       if (needs_token) return faint(" Not connected, ^Info connects to Lichess");
@@ -1472,7 +1562,8 @@ namespace
     {
       Elements rows{};
       int current_row{};
-      add_moves(rows, 0, current_row);
+      const auto state{game_reviewer.snapshot()};
+      add_moves(rows, 0, current_row, state.covers_start_of(main_line()) ? state.summary.get() : nullptr);
       const auto detail{shown != source::puzzle ? describe_result(game)
                         : is_puzzle_over        ? std::format("Puzzle rated {}", puzzle.rating)
                                                 : std::string{is_puzzle_rated ? "Rated puzzle" : "Casual puzzle"}};
@@ -1481,7 +1572,8 @@ namespace
     }
 
     // Adds a line in rows of a white and a black move, with the branch that leaves it below the row that it leaves.
-    void add_moves(Elements &rows, const std::size_t depth, int &current_row) const
+    // Moves of the main line are marked if there is a summary of it.
+    void add_moves(Elements &rows, const std::size_t depth, int &current_row, const review::summary *const summary) const
     {
       const auto &lines{moves.all_lines()};
       const auto &line{lines.at(depth)};
@@ -1500,7 +1592,11 @@ namespace
           cells.push_back(faint(std::format("{:>3}. ", half_move / 2 + 1)));
           if (is_black) cells.push_back(faint(std::format("{:<9}", "...")));
         }
-        auto cell{text(std::format(" {:<8}", line.positions.at(index - line.first).san))};
+        auto content{line.positions.at(index - line.first).san};
+        const auto judgement{judgement_at(depth == 0 ? summary : nullptr, index)};
+        // The longest moves have no room for a symbol, and are only coloured.
+        if (const auto symbol{judgement_symbol(judgement)}; content.size() + symbol.size() <= 8) content += symbol;
+        auto cell{text(std::format(" {:<8}", content))};
         if (!branch && index == moves.index())
         {
           cell = cell | bold | color(Color::Black) | bgcolor(accent_color());
@@ -1508,14 +1604,37 @@ namespace
         }
         else if (branch && index >= branch->first)
           cell = cell | color(faint_color());
+        else if (judgement != review::judgement::good)
+          cell = cell | color(judgement_color(judgement));
         cells.push_back(std::move(cell));
         if (!is_black && index != line.last()) continue;
         rows.push_back(hbox(std::exchange(cells, {})));
         if (is_branch_added || index < branch->first) continue;
         is_branch_added = true;
-        add_moves(rows, depth + 1, current_row);
+        add_moves(rows, depth + 1, current_row, summary);
       }
-      if (!is_branch_added) add_moves(rows, depth + 1, current_row);
+      if (!is_branch_added) add_moves(rows, depth + 1, current_row, summary);
+    }
+
+    static std::string judgement_symbol(const review::judgement judgement)
+    {
+      switch (judgement)
+      {
+        case review::judgement::inaccuracy: return "?!";
+        case review::judgement::mistake: return "?";
+        case review::judgement::blunder: return "??";
+        default: return {};
+      }
+    }
+    static Color judgement_color(const review::judgement judgement)
+    {
+      switch (judgement)
+      {
+        case review::judgement::inaccuracy: return inaccuracy_color();
+        case review::judgement::mistake: return mistake_color();
+        case review::judgement::blunder: return blunder_color();
+        default: return text_color();
+      }
     }
 
     Element render_panel() const
@@ -1527,6 +1646,7 @@ namespace
         case panel::practice: return render_practice();
         case panel::puzzle: return render_puzzle();
         case panel::token: return render_token();
+        case panel::review: return render_review();
         default: return render_live();
       }
     }
@@ -1544,6 +1664,17 @@ namespace
              }) |
              color(text_color()) | bgcolor(panel_color()) | ftxui::size(WIDTH, EQUAL, std::min(width, Terminal::Size().dimx)) |
              clear_under | center;
+    }
+
+    // Adds whatever went wrong below the rows of a panel, which takes up no space otherwise.
+    static Element with_error(Elements rows, const std::string &error)
+    {
+      if (!error.empty())
+      {
+        rows.push_back(text(""));
+        rows.push_back(text("   " + error) | color(loss_color()));
+      }
+      return vbox(std::move(rows));
     }
 
     Element render_info() const
@@ -1589,8 +1720,9 @@ namespace
       const auto finished_count{overview->finished->size()};
       // With both kinds of games there is a title above each and an empty row in between.
       const std::size_t past_start{ongoing_count == 0 ? 0 : ongoing_count + 3};
-      const auto total{past_start + finished_count + 1};
-      const auto height{static_cast<std::size_t>(list_height())};
+      const std::string note{!overview->has_all_finished ? "   Loading" : finished_count == 0 ? "   No games yet" : ""};
+      const auto total{past_start + finished_count + (note.empty() ? 0 : 1)};
+      const auto height{std::min(static_cast<std::size_t>(list_height()), total)};
       const auto selected_row{ongoing_count == 0         ? selected
                               : selected < ongoing_count ? selected + 1
                                                          : selected - ongoing_count + past_start};
@@ -1600,8 +1732,8 @@ namespace
       Elements rows{};
       for (auto index{first}; index < std::min(first + height, total); ++index)
       {
-        if (index + 1 == total)
-          rows.push_back(faint(!overview->has_all_finished ? "   Loading" : finished_count == 0 ? "   No games yet" : ""));
+        if (index == past_start + finished_count)
+          rows.push_back(faint(note));
         else if (index >= past_start)
           rows.push_back(render_game(index - past_start + ongoing_count));
         else if (index == 0 || index + 1 == past_start)
@@ -1657,7 +1789,7 @@ namespace
                      }};
       const auto &elo{practice_elos.at(practice_elo)};
       return popup(46, text("Computer"), text(""),
-                   vbox({
+                   with_error({
                      row(opponent_row, "Opponent", is_practice_on_lichess ? "Lichess" : "Built-in Stockfish"),
                      is_practice_on_lichess
                        ? row(strength_row, "Level", std::to_string(practice_level))
@@ -1666,10 +1798,84 @@ namespace
                          practice_side == side::random  ? "Random"
                          : practice_side == side::white ? "White"
                                                         : "Black"),
-                     text(""),
-                     text("   " + (is_practice_on_lichess ? computer.error : "")) | color(loss_color()),
-                   }),
+                   }, is_practice_on_lichess ? computer.error : ""),
                    "Enter starts a game   Esc closes");
+    }
+
+    Element render_review() const
+    {
+      constexpr int width{64};
+      constexpr int column_width{21};
+      const auto state{game_reviewer.snapshot()};
+      const auto show{[](const std::string &detail, Element content, const std::string &hint)
+                      { return popup(width, text("Analysis"), faint(detail), std::move(content), hint); }};
+      if (is_choosing_review)
+      {
+        if (const auto obstacle{review_obstacle()}; !obstacle.empty()) return show("", faint("   " + obstacle), "Esc closes");
+        const auto time{review_times.at(review_time)};
+        const auto total{std::chrono::ceil<std::chrono::seconds>(time * main_line().size())};
+        return show("",
+                    vbox({
+                      hbox({text("   Time per move"), filler(),
+                            render_choice(std::format("{}s", static_cast<double>(time.count()) / 1000.0), true),
+                            text("   ")}) |
+                        bgcolor(selection_color()),
+                      faint(std::format("   Takes up to {} for {} moves",
+                                        format_duration(total), main_line().size() - 1)),
+                    }),
+                    "Enter starts the analysis   Esc closes");
+      }
+      if (state.has_failed)
+        return show("", text("   Stockfish cannot analyse this game") | color(loss_color()),
+                    "Enter tries again   Esc closes");
+      if (!state.summary)
+      {
+        const auto total{state.positions ? state.positions->size() : 1};
+        return show(std::format("{}%", state.evaluated * 100 / total),
+                    hbox({text("   "), gauge(static_cast<float>(state.evaluated) / static_cast<float>(total)) |
+                                         color(accent_color()) | flex, text("   ")}),
+                    "Backspace stops   Esc continues in the background");
+      }
+
+      const auto row{[](const std::string &label, Element white, Element black)
+                     {
+                       const auto column{[](Element content)
+                                         {
+                                           return hbox({filler(), std::move(content)}) |
+                                                  ftxui::size(WIDTH, EQUAL, column_width);
+                                         }};
+                       return hbox({faint("   " + label), filler(), column(std::move(white)), column(std::move(black)),
+                                    text("   ")});
+                     }};
+      const auto percentage{[](const std::optional<double> &value)
+                            { return value ? text(std::format("{}%", std::lround(*value))) | bold : faint("-"); }};
+      const auto count{[](const int value, const Color &shade)
+                       { return value == 0 ? faint("0") : text(std::to_string(value)) | bold | color(shade); }};
+      const auto loss{[](const std::optional<int> &value)
+                      { return value ? text(std::to_string(*value)) | bold : faint("-"); }};
+      const auto name{[](const lichess::player &player, const std::string &side)
+                      { return text(player.name.empty() ? side : player.name) | bold; }};
+      const auto &white{state.summary->white};
+      const auto &black{state.summary->black};
+      Elements rows{
+        row("", name(game.white, "White"), name(game.black, "Black")),
+        text(""),
+        row("Accuracy", percentage(white.accuracy), percentage(black.accuracy)),
+        row("Centipawn loss", loss(white.centipawn_loss), loss(black.centipawn_loss)),
+        text(""),
+        row("Inaccuracies", count(white.inaccuracies, inaccuracy_color()),
+            count(black.inaccuracies, inaccuracy_color())),
+        row("Mistakes", count(white.mistakes, mistake_color()), count(black.mistakes, mistake_color())),
+        row("Blunders", count(white.blunders, blunder_color()), count(black.blunders, blunder_color())),
+        text(""),
+      };
+      const std::array<std::string, 3> phases{"Opening", "Middlegame", "Endgame"};
+      for (std::size_t index{}; index < phases.size(); ++index)
+        rows.push_back(row(phases.at(index), percentage(white.phase_accuracies.at(index)),
+                           percentage(black.phase_accuracies.at(index))));
+      return show(std::format("{} moves, {}s per move", state.positions->size() - 1,
+                              static_cast<double>(state.time.count()) / 1000.0), vbox(std::move(rows)),
+                  "Enter analyses again   Esc closes");
     }
 
     Element render_token() const
@@ -1682,7 +1888,7 @@ namespace
       std::string dots{};
       for (std::size_t index{}; index < std::min(token_text.size(), visible); ++index) dots += "•";
       return popup(width, text("Connect to Lichess"), text(""),
-                   vbox({
+                   with_error({
                      text("   Games and puzzles need an access token, which is like a"),
                      text("   password for only this program. Lichess creates it on a"),
                      text("   page that Enter opens. Copy it, and paste it here."),
@@ -1690,9 +1896,7 @@ namespace
                      hbox({text("   Token"), filler(), token_text.empty() ? faint("paste it here") : text(dots) | bold,
                            text("   ")}) |
                        bgcolor(selection_color()),
-                     text(""),
-                     text("   " + (form_error.empty() ? state.error : form_error)) | color(loss_color()),
-                   }),
+                   }, form_error.empty() ? state.error : form_error),
                    token_text.empty() ? "Enter opens the page   Esc continues without"
                                       : "Enter connects   Esc continues without");
     }
@@ -1710,13 +1914,11 @@ namespace
                        return is_selected ? element | bgcolor(selection_color()) : element;
                      }};
       return popup(46, text("Puzzle"), text(""),
-                   vbox({
+                   with_error({
                      row(theme_row, "Theme", puzzle_themes().at(theme_index).name),
                      row(difficulty_row, "Difficulty", puzzle_difficulties().at(difficulty_index).name),
                      row(puzzle_mode_row, "Mode", wants_rated_puzzles ? "Rated" : "Casual"),
-                     text(""),
-                     text("   " + state.error) | color(loss_color()),
-                   }),
+                   }, state.error),
                    "Enter starts a puzzle   Esc closes");
     }
 
@@ -1756,7 +1958,7 @@ namespace
       const auto link{link_text.size() > visible ? "…" + link_text.substr(link_text.size() - visible) : link_text};
       const auto &error{!form_error.empty() ? form_error : !seek_error.empty() ? seek_error : invite.error};
       return show("",
-                  vbox({
+                  with_error({
                     render_form_row(time_row, "Time control",
                                     text(time_text + (form_selected == time_row ? "_" : "")) | bold),
                     render_form_row(mode_row, "Mode", render_choice(is_rated ? "Rated" : "Casual", is_mode)),
@@ -1766,9 +1968,7 @@ namespace
                     render_form_row(join_row, "Join with a link",
                                     link_text.empty() && !is_joining ? faint("paste it here")
                                                                      : text(link + (is_joining ? "_" : "")) | bold),
-                    text(""),
-                    text("   " + error) | color(loss_color()),
-                  }),
+                  }, error),
                   std::string{is_joining                    ? "Enter joins the game"
                               : form_selected == invite_row ? "Enter copies a link"
                                                             : "Enter finds a match"} +
@@ -1813,6 +2013,10 @@ namespace
     // The strength in the game that is being played, as opposed to in the panel.
     std::optional<int> active_elo{};
 
+    std::size_t review_time{1};
+    // Whether the panel is about the next analysis, as opposed to the current one.
+    bool is_choosing_review{};
+
     // Whether there is no access token that works.
     bool needs_token{};
     std::string token_text{};
@@ -1846,6 +2050,7 @@ namespace
     std::function<void()> redraw;
     analyzer engine;
     practice_engine practice;
+    reviewer game_reviewer;
     session::authenticator tokens;
     session::synchronizer account;
     session::event_listener events;

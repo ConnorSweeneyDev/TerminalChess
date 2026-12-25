@@ -1,0 +1,343 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "lichess.hpp"
+
+// Each class here owns a thread that talks to Lichess, so that the interface never waits for the network. They call
+// their callback from that thread whenever there is something new to show.
+namespace session
+{
+  struct overview
+  {
+    std::optional<lichess::account> account{};
+    std::vector<lichess::game> ongoing{};
+    // From newest to oldest, growing as more are asked for.
+    std::shared_ptr<const std::vector<lichess::game>> finished{std::make_shared<std::vector<lichess::game>>()};
+    bool has_all_finished{};
+    // False until ongoing games have been fetched, and again whenever fetching them fails.
+    bool is_ongoing_known{};
+    bool is_token_rejected{};
+    std::string error{};
+  };
+
+  // Keeps an overview of the account up to date.
+  class synchronizer
+  {
+  public:
+    synchronizer(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~synchronizer();
+    synchronizer(const synchronizer &) = delete;
+    synchronizer &operator=(const synchronizer &) = delete;
+    synchronizer(synchronizer &&) = delete;
+    synchronizer &operator=(synchronizer &&) = delete;
+
+    // Fetches everything again.
+    void refresh();
+    // As above, but without waiting any longer after an error.
+    void retry();
+    // Fetches the ongoing games without waiting for the next time that would happen anyway.
+    void check_ongoing();
+    // Fetches the finished games before the oldest one that is known.
+    void load_more();
+    std::shared_ptr<const overview> snapshot() const;
+
+  private:
+    void work();
+    void synchronize();
+    void load_page(overview &next, const bool is_newest) const;
+    void publish(const overview &next);
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> stopping{};
+    mutable std::mutex mutex{};
+    std::condition_variable wake{};
+    std::shared_ptr<const overview> state{std::make_shared<overview>()};
+    bool wants_everything{true};
+    bool is_retrying{};
+    bool wants_ongoing{};
+    bool wants_more{};
+    std::thread worker{};
+  };
+
+  // Finds out whether an access token works.
+  class authenticator
+  {
+  public:
+    struct status
+    {
+      bool is_checking{};
+      std::string error{};
+    };
+
+    explicit authenticator(std::function<void()> on_change_callback);
+    ~authenticator();
+    authenticator(const authenticator &) = delete;
+    authenticator &operator=(const authenticator &) = delete;
+    authenticator(authenticator &&) = delete;
+    authenticator &operator=(authenticator &&) = delete;
+
+    void check(const std::string &token);
+    // The token that was accepted, once.
+    std::optional<std::string> take_accepted();
+    status snapshot() const;
+
+  private:
+    void work();
+
+    std::function<void()> on_change{};
+    std::atomic<bool> stopping{};
+    mutable std::mutex mutex{};
+    std::condition_variable wake{};
+    std::optional<std::string> wanted{};
+    std::optional<std::string> accepted{};
+    status state{};
+    std::thread worker{};
+  };
+
+  // Listens for games starting and finishing anywhere on the account.
+  class event_listener
+  {
+  public:
+    event_listener(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~event_listener();
+    event_listener(const event_listener &) = delete;
+    event_listener &operator=(const event_listener &) = delete;
+    event_listener(event_listener &&) = delete;
+    event_listener &operator=(event_listener &&) = delete;
+
+    // The games that have started (true) or finished (false) since this was last called.
+    std::vector<std::pair<std::string, bool>> take();
+
+  private:
+    void work();
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> stopping{};
+    std::mutex mutex{};
+    std::condition_variable wake{};
+    std::vector<std::pair<std::string, bool>> events{};
+    std::thread worker{};
+  };
+
+  // Looks for an opponent.
+  class seeker
+  {
+  public:
+    struct status
+    {
+      // Remains true after an opponent is found until the game is known to have started.
+      bool is_active{};
+      std::string error{};
+    };
+
+    seeker(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~seeker();
+    seeker(const seeker &) = delete;
+    seeker &operator=(const seeker &) = delete;
+    seeker(seeker &&) = delete;
+    seeker &operator=(seeker &&) = delete;
+
+    void start(const lichess::seek &options);
+    // Also used once the game has started.
+    void stop();
+    status snapshot() const;
+
+  private:
+    void work();
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> cancelled{};
+    bool stopping{};
+    mutable std::mutex mutex{};
+    std::condition_variable wake{};
+    std::optional<lichess::seek> wanted{};
+    status state{};
+    std::thread worker{};
+  };
+
+  // Creates invites for other players or joins theirs, and starts games against the computer of Lichess.
+  class inviter
+  {
+  public:
+    struct status
+    {
+      // The invite whose game is being waited for, which is not known yet while one is being created.
+      std::string id{};
+      // Only set for invites that were created here.
+      std::string url{};
+      // Whether Lichess has yet to confirm the last request.
+      bool is_busy{};
+      std::string error{};
+      // Whether the game does not have to be waited for, since the computer is always ready.
+      bool has_started{};
+
+      bool is_waiting() const { return !id.empty() && !is_busy; }
+    };
+
+    inviter(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~inviter();
+    inviter(const inviter &) = delete;
+    inviter &operator=(const inviter &) = delete;
+    inviter(inviter &&) = delete;
+    inviter &operator=(inviter &&) = delete;
+
+    // These do nothing while another request is busy.
+    void create(const lichess::seek &options);
+    void join(const std::string &id, const std::string &color);
+    void play_computer(const int level, const std::string &color);
+    // Withdraws an invite that was created here, or stops waiting for one that was joined.
+    void cancel();
+    // Has to be called once the game has started.
+    void finish();
+    status snapshot() const;
+
+  private:
+    // Returns the state to end up in.
+    using request = std::function<status()>;
+    void begin(const std::string &id, request next);
+    void work();
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> stopping{};
+    mutable std::mutex mutex{};
+    std::condition_variable wake{};
+    request wanted{};
+    status state{};
+    std::thread worker{};
+  };
+
+  // Fetches puzzles and submits the results.
+  class puzzler
+  {
+  public:
+    struct status
+    {
+      bool is_loading{};
+      std::string error{};
+      // The last puzzle that was submitted, and what came of it.
+      std::string submitted_id{};
+      lichess::puzzle_result result{};
+    };
+
+    puzzler(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~puzzler();
+    puzzler(const puzzler &) = delete;
+    puzzler &operator=(const puzzler &) = delete;
+    puzzler(puzzler &&) = delete;
+    puzzler &operator=(puzzler &&) = delete;
+
+    // Does nothing if a puzzle is already being fetched.
+    void fetch(const std::string &theme, const std::string &difficulty);
+    void submit(const std::string &theme, const std::string &id, const bool is_solved, const bool is_rated);
+    // The puzzle that was fetched, once.
+    std::optional<lichess::puzzle> take();
+    status snapshot() const;
+
+  private:
+    void enqueue(std::function<void()> request);
+    void work();
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> stopping{};
+    mutable std::mutex mutex{};
+    std::condition_variable wake{};
+    // In order, so that the next puzzle suits the rating after the last one.
+    std::deque<std::function<void()>> queue{};
+    std::optional<lichess::puzzle> found{};
+    status state{};
+    std::thread worker{};
+  };
+
+  // Follows a single ongoing game.
+  class live_game
+  {
+  public:
+    struct status
+    {
+      std::string id{};
+      std::optional<lichess::game> details{};
+      lichess::game_state state{};
+      std::chrono::steady_clock::time_point received_at{};
+      // When victory can be claimed because the opponent has left.
+      std::optional<std::chrono::steady_clock::time_point> claim_at{};
+      std::string error{};
+    };
+
+    live_game(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~live_game();
+    live_game(const live_game &) = delete;
+    live_game &operator=(const live_game &) = delete;
+    live_game(live_game &&) = delete;
+    live_game &operator=(live_game &&) = delete;
+
+    void open(const std::string &id, const std::string &username);
+    status snapshot() const;
+
+  private:
+    void work();
+    void receive(const std::string &id, const lichess::game_update &update);
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> cancelled{};
+    bool stopping{};
+    mutable std::mutex mutex{};
+    std::condition_variable wake{};
+    std::optional<std::string> wanted{};
+    std::string user{};
+    status state{};
+    std::thread worker{};
+  };
+
+  // Sends moves and other actions in order.
+  class action_sender
+  {
+  public:
+    struct failure
+    {
+      std::string action{};
+      std::string error{};
+    };
+
+    action_sender(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~action_sender();
+    action_sender(const action_sender &) = delete;
+    action_sender &operator=(const action_sender &) = delete;
+    action_sender(action_sender &&) = delete;
+    action_sender &operator=(action_sender &&) = delete;
+
+    void send(const std::string &id, const std::string &action);
+    // The latest failure since this was last called.
+    std::optional<failure> take_failure();
+
+  private:
+    void work();
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> stopping{};
+    std::mutex mutex{};
+    std::condition_variable wake{};
+    std::deque<std::pair<std::string, std::string>> queue{};
+    std::optional<failure> latest_failure{};
+    std::thread worker{};
+  };
+}

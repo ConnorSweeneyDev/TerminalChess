@@ -1,0 +1,793 @@
+#include "session.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "lichess.hpp"
+
+namespace
+{
+  constexpr int page_size{50};
+  constexpr std::chrono::seconds poll_interval{10};
+  constexpr std::chrono::seconds retry_interval{2};
+  constexpr std::chrono::seconds rate_limit_interval{60};
+  constexpr std::chrono::seconds pairing_time{15};
+
+  bool contains(const std::vector<lichess::game> &games, const std::string &id)
+  { return std::ranges::find(games, id, &lichess::game::id) != games.end(); }
+}
+
+namespace session
+{
+  synchronizer::synchronizer(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  synchronizer::~synchronizer()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void synchronizer::refresh()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      wants_everything = true;
+    }
+    wake.notify_one();
+  }
+
+  void synchronizer::retry()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      wants_everything = true;
+      is_retrying = true;
+    }
+    wake.notify_one();
+  }
+
+  void synchronizer::check_ongoing()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      wants_ongoing = true;
+    }
+    wake.notify_one();
+  }
+
+  void synchronizer::load_more()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (wants_more || state->has_all_finished) return;
+      wants_more = true;
+    }
+    wake.notify_one();
+  }
+
+  std::shared_ptr<const overview> synchronizer::snapshot() const
+  {
+    const std::scoped_lock lock{mutex};
+    return state;
+  }
+
+  void synchronizer::work()
+  {
+    while (!stopping)
+    {
+      std::string error{};
+      bool is_rate_limited{};
+      bool is_token_rejected{};
+      try
+      {
+        synchronize();
+      }
+      catch (const lichess::rate_limited &exception)
+      {
+        error = exception.what();
+        is_rate_limited = true;
+      }
+      catch (const lichess::token_rejected &exception)
+      {
+        error = exception.what();
+        is_token_rejected = true;
+      }
+      catch (const std::exception &exception)
+      {
+        error = exception.what();
+      }
+      if (!error.empty())
+      {
+        auto next{*snapshot()};
+        next.error = error;
+        next.is_ongoing_known = false;
+        next.is_token_rejected = is_token_rejected;
+        publish(next);
+      }
+
+      std::unique_lock lock{mutex};
+      if (is_rate_limited)
+        wake.wait_for(lock, rate_limit_interval, [this] { return stopping || is_retrying; });
+      else
+        wake.wait_for(
+          lock, poll_interval, [&]
+          { return stopping || is_retrying || (error.empty() && (wants_everything || wants_ongoing || wants_more)); });
+      is_retrying = false;
+    }
+  }
+
+  void synchronizer::synchronize()
+  {
+    auto next{*snapshot()};
+    bool is_everything{};
+    bool is_more{};
+    {
+      const std::scoped_lock lock{mutex};
+      is_everything = std::exchange(wants_everything, false);
+      is_more = wants_more;
+      wants_ongoing = false;
+    }
+    try
+    {
+      if (!next.account || is_everything) next.account = client.fetch_account(stopping);
+      const auto previous{std::move(next.ongoing)};
+      next.ongoing = client.fetch_ongoing(next.account->username, stopping);
+      next.is_ongoing_known = true;
+      next.is_token_rejected = false;
+      next.error.clear();
+      publish(next);
+
+      const auto has_ended{std::ranges::any_of(previous, [&next](const auto &game)
+                                               { return !contains(next.ongoing, game.id); })};
+      if (is_everything || has_ended)
+      {
+        // A finished game also changes the ratings.
+        if (!is_everything) next.account = client.fetch_account(stopping);
+        load_page(next, true);
+        publish(next);
+      }
+      if (is_more)
+      {
+        load_page(next, false);
+        const std::scoped_lock lock{mutex};
+        wants_more = false;
+      }
+      if (is_more) publish(next);
+    }
+    catch (...)
+    {
+      // Whatever was not fetched is still needed.
+      const std::scoped_lock lock{mutex};
+      wants_everything = true;
+      throw;
+    }
+  }
+
+  void synchronizer::load_page(overview &next, const bool is_newest) const
+  {
+    const auto &known{*next.finished};
+    // Several games can start at the same time, so the oldest known game is fetched again rather than excluded.
+    const auto until{is_newest || known.empty() ? std::int64_t{} : known.back().created_at};
+    const auto page{client.fetch_finished(next.account->username, page_size, until, stopping)};
+    auto games{std::make_shared<std::vector<lichess::game>>()};
+    std::vector<lichess::game> added{};
+    std::ranges::copy_if(page, std::back_inserter(added),
+                         [&known](const auto &game) { return !contains(known, game.id); });
+    const auto is_last_page{page.size() < static_cast<std::size_t>(page_size)};
+
+    if (!is_newest)
+    {
+      *games = known;
+      games->insert(games->end(), added.begin(), added.end());
+      next.has_all_finished = is_last_page || added.empty();
+    }
+    else if (added.size() == page.size())
+    {
+      // Nothing overlaps, so there may be a gap between this page and the known games.
+      *games = page;
+      next.has_all_finished = is_last_page;
+    }
+    else
+    {
+      *games = added;
+      games->insert(games->end(), known.begin(), known.end());
+    }
+    next.finished = std::move(games);
+  }
+
+  void synchronizer::publish(const overview &next)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      state = std::make_shared<overview>(next);
+    }
+    on_change();
+  }
+
+  authenticator::authenticator(std::function<void()> on_change_callback) : on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  authenticator::~authenticator()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void authenticator::check(const std::string &token)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.is_checking) return;
+      wanted = token;
+      state = {true, {}};
+    }
+    wake.notify_one();
+  }
+
+  std::optional<std::string> authenticator::take_accepted()
+  {
+    const std::scoped_lock lock{mutex};
+    return std::exchange(accepted, {});
+  }
+
+  authenticator::status authenticator::snapshot() const
+  {
+    const std::scoped_lock lock{mutex};
+    return state;
+  }
+
+  void authenticator::work()
+  {
+    while (true)
+    {
+      std::string token{};
+      {
+        std::unique_lock lock{mutex};
+        wake.wait(lock, [this] { return stopping || wanted; });
+        if (stopping) return;
+        token = *std::exchange(wanted, {});
+      }
+      std::string error{};
+      try
+      {
+        lichess::client{token}.fetch_account(stopping);
+      }
+      catch (const std::exception &exception)
+      {
+        error = exception.what();
+      }
+      {
+        const std::scoped_lock lock{mutex};
+        if (error.empty()) accepted = token;
+        state = {false, error};
+      }
+      on_change();
+    }
+  }
+
+  event_listener::event_listener(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  event_listener::~event_listener()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  std::vector<std::pair<std::string, bool>> event_listener::take()
+  {
+    const std::scoped_lock lock{mutex};
+    return std::exchange(events, {});
+  }
+
+  void event_listener::work()
+  {
+    while (!stopping)
+    {
+      std::chrono::seconds delay{retry_interval};
+      try
+      {
+        client.stream_events(
+          [this](const std::string &id, const bool is_start)
+          {
+            {
+              const std::scoped_lock lock{mutex};
+              events.emplace_back(id, is_start);
+            }
+            on_change();
+          },
+          stopping);
+      }
+      catch (const lichess::rate_limited &)
+      {
+        delay = rate_limit_interval;
+      }
+      catch (const std::exception &)
+      {
+        // The synchronizer reports connection problems, and notices games by itself in the meantime.
+        delay = poll_interval;
+      }
+      std::unique_lock lock{mutex};
+      wake.wait_for(lock, delay, [this] { return stopping.load(); });
+    }
+  }
+
+  seeker::seeker(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  seeker::~seeker()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+      cancelled = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void seeker::start(const lichess::seek &options)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.is_active) return;
+      wanted = options;
+      cancelled = false;
+      state = {true, {}};
+    }
+    wake.notify_one();
+  }
+
+  void seeker::stop()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      cancelled = true;
+    }
+    wake.notify_one();
+  }
+
+  seeker::status seeker::snapshot() const
+  {
+    const std::scoped_lock lock{mutex};
+    return state;
+  }
+
+  void seeker::work()
+  {
+    while (true)
+    {
+      lichess::seek options{};
+      {
+        std::unique_lock lock{mutex};
+        wake.wait(lock, [this] { return stopping || wanted; });
+        if (stopping) return;
+        options = *std::exchange(wanted, {});
+      }
+      std::string error{};
+      try
+      {
+        client.stream_seek(options, cancelled);
+      }
+      catch (const std::exception &exception)
+      {
+        error = exception.what();
+      }
+      {
+        // The connection closes both when an opponent is found and when the seek expires, and only the former is
+        // followed by a game.
+        std::unique_lock lock{mutex};
+        if (error.empty() && !wake.wait_for(lock, pairing_time, [this] { return cancelled.load(); }))
+          error = "No opponent was found";
+        state = {false, cancelled ? std::string{} : error};
+      }
+      on_change();
+    }
+  }
+
+  inviter::inviter(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  inviter::~inviter()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void inviter::create(const lichess::seek &options)
+  {
+    begin({},
+          [this, options]
+          {
+            const auto invite{client.create_invite(options, stopping)};
+            // An invite needs two players, and this is one of them.
+            client.join_invite(invite.id, {}, stopping);
+            return status{invite.id, invite.url, false, {}, false};
+          });
+  }
+
+  void inviter::join(const std::string &id, const std::string &color)
+  {
+    // The game can start before Lichess responds, so its ID has to be known from the beginning.
+    begin(id,
+          [this, id, color]
+          {
+            client.join_invite(id, color, stopping);
+            return status{id, {}, false, {}, false};
+          });
+  }
+
+  void inviter::play_computer(const int level, const std::string &color)
+  {
+    begin({}, [this, level, color]
+          { return status{client.start_computer_game(level, color, stopping), {}, false, {}, true}; });
+  }
+
+  void inviter::cancel()
+  {
+    const auto current{snapshot()};
+    if (current.is_busy) return;
+    if (current.url.empty())
+      finish();
+    else
+      begin(current.id,
+            [this, id = current.id]
+            {
+              client.cancel_invite(id, stopping);
+              return status{};
+            });
+  }
+
+  void inviter::finish()
+  {
+    const std::scoped_lock lock{mutex};
+    state = {};
+  }
+
+  inviter::status inviter::snapshot() const
+  {
+    const std::scoped_lock lock{mutex};
+    return state;
+  }
+
+  void inviter::begin(const std::string &id, request next)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.is_busy || wanted) return;
+      wanted = std::move(next);
+      state = {id, {}, true, {}, false};
+    }
+    wake.notify_one();
+  }
+
+  void inviter::work()
+  {
+    while (true)
+    {
+      request next{};
+      {
+        std::unique_lock lock{mutex};
+        wake.wait(lock, [this] { return stopping || wanted; });
+        if (stopping) return;
+        next = std::exchange(wanted, {});
+      }
+      status result{};
+      try
+      {
+        result = next();
+      }
+      catch (const std::exception &exception)
+      {
+        result.error = exception.what();
+      }
+      {
+        const std::scoped_lock lock{mutex};
+        // Otherwise the game has already started.
+        if (state.is_busy) state = result;
+      }
+      on_change();
+    }
+  }
+
+  puzzler::puzzler(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  puzzler::~puzzler()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void puzzler::fetch(const std::string &theme, const std::string &difficulty)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.is_loading) return;
+      state.is_loading = true;
+      state.error.clear();
+      found.reset();
+    }
+    enqueue(
+      [this, theme, difficulty]
+      {
+        const auto puzzle{client.fetch_puzzle(theme, difficulty, stopping)};
+        const std::scoped_lock lock{mutex};
+        found = puzzle;
+        state.is_loading = false;
+      });
+  }
+
+  void puzzler::submit(const std::string &theme, const std::string &id, const bool is_solved, const bool is_rated)
+  {
+    enqueue(
+      [this, theme, id, is_solved, is_rated]
+      {
+        const auto result{client.submit_puzzle(theme, id, is_solved, is_rated, stopping)};
+        const std::scoped_lock lock{mutex};
+        state.submitted_id = id;
+        state.result = result;
+      });
+  }
+
+  std::optional<lichess::puzzle> puzzler::take()
+  {
+    const std::scoped_lock lock{mutex};
+    return std::exchange(found, {});
+  }
+
+  puzzler::status puzzler::snapshot() const
+  {
+    const std::scoped_lock lock{mutex};
+    return state;
+  }
+
+  void puzzler::enqueue(std::function<void()> request)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      queue.push_back(std::move(request));
+    }
+    wake.notify_one();
+  }
+
+  void puzzler::work()
+  {
+    while (true)
+    {
+      std::function<void()> next{};
+      {
+        std::unique_lock lock{mutex};
+        wake.wait(lock, [this] { return stopping || !queue.empty(); });
+        if (stopping) return;
+        next = std::move(queue.front());
+        queue.pop_front();
+      }
+      try
+      {
+        next();
+      }
+      catch (const std::exception &exception)
+      {
+        const std::scoped_lock lock{mutex};
+        state.error = exception.what();
+        // A puzzle can still be waiting to be fetched when submitting the last one fails.
+        if (queue.empty()) state.is_loading = false;
+      }
+      on_change();
+    }
+  }
+
+  live_game::live_game(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  live_game::~live_game()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+      cancelled = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void live_game::open(const std::string &id, const std::string &username)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.id == id) return;
+      state = {};
+      state.id = id;
+      user = username;
+      wanted = id;
+      cancelled = true;
+    }
+    wake.notify_one();
+  }
+
+  live_game::status live_game::snapshot() const
+  {
+    const std::scoped_lock lock{mutex};
+    return state;
+  }
+
+  void live_game::work()
+  {
+    while (true)
+    {
+      std::string id{};
+      std::string username{};
+      {
+        std::unique_lock lock{mutex};
+        wake.wait(lock, [this] { return stopping || wanted; });
+        if (stopping) return;
+        id = *wanted;
+        username = user;
+        cancelled = false;
+      }
+      std::string error{};
+      std::chrono::seconds delay{retry_interval};
+      try
+      {
+        client.stream_game(id, username, [&](const lichess::game_update &update) { receive(id, update); }, cancelled);
+      }
+      catch (const lichess::rate_limited &exception)
+      {
+        error = exception.what();
+        delay = rate_limit_interval;
+      }
+      catch (const std::exception &exception)
+      {
+        error = exception.what();
+      }
+
+      std::unique_lock lock{mutex};
+      if (stopping) return;
+      if (wanted != id) continue;
+      if (state.details && !state.state.is_running())
+      {
+        wanted.reset();
+        continue;
+      }
+      state.error = error.empty() ? "Reconnecting to the game" : error;
+      lock.unlock();
+      on_change();
+      lock.lock();
+      wake.wait_for(lock, delay, [this, &id] { return stopping || wanted != id; });
+    }
+  }
+
+  void live_game::receive(const std::string &id, const lichess::game_update &update)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.id != id) return;
+      const auto now{std::chrono::steady_clock::now()};
+      state.error.clear();
+      if (update.details) state.details = update.details;
+      if (update.state)
+      {
+        state.state = *update.state;
+        state.received_at = now;
+      }
+      if (update.claim_seconds)
+      {
+        state.claim_at.reset();
+        if (*update.claim_seconds >= 0) state.claim_at = now + std::chrono::seconds{*update.claim_seconds};
+      }
+    }
+    on_change();
+  }
+
+  action_sender::action_sender(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  action_sender::~action_sender()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void action_sender::send(const std::string &id, const std::string &action)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      queue.emplace_back(id, action);
+    }
+    wake.notify_one();
+  }
+
+  std::optional<action_sender::failure> action_sender::take_failure()
+  {
+    const std::scoped_lock lock{mutex};
+    return std::exchange(latest_failure, {});
+  }
+
+  void action_sender::work()
+  {
+    while (true)
+    {
+      std::pair<std::string, std::string> next{};
+      {
+        std::unique_lock lock{mutex};
+        wake.wait(lock, [this] { return stopping || !queue.empty(); });
+        if (stopping) return;
+        next = queue.front();
+        queue.pop_front();
+      }
+      try
+      {
+        client.act(next.first, next.second, stopping);
+      }
+      catch (const std::exception &exception)
+      {
+        {
+          const std::scoped_lock lock{mutex};
+          latest_failure = failure{next.second, exception.what()};
+        }
+        on_change();
+      }
+    }
+  }
+}

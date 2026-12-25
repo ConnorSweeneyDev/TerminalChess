@@ -1,0 +1,185 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace lichess
+{
+  struct rating
+  {
+    std::string name{};
+    int value{};
+    int games{};
+    int progress{};
+    bool provisional{};
+  };
+
+  struct account
+  {
+    std::string username{};
+    std::vector<rating> ratings{};
+    int wins{};
+    int draws{};
+    int losses{};
+    int game_count{};
+  };
+
+  struct player
+  {
+    std::string name{};
+    int rating{};
+  };
+
+  enum class outcome { ongoing, win, draw, loss };
+
+  struct game
+  {
+    std::string id{};
+    std::string speed{};
+    std::string variant{};
+    std::string status{};
+    std::string opening{};
+    player white{};
+    player black{};
+    bool user_is_white{true};
+    outcome result{outcome::ongoing};
+    // Milliseconds since the Unix epoch.
+    std::int64_t created_at{};
+    // Finished games have an initial position and moves in SAN; ongoing games only have their current position.
+    std::string fen{};
+    std::vector<std::string> moves{};
+    std::string last_move{};
+    bool is_user_turn{};
+
+    const player &opponent() const { return user_is_white ? black : white; }
+  };
+
+  // The changing part of a game that is being played.
+  struct game_state
+  {
+    // In UCI notation, from the initial position of the game.
+    std::vector<std::string> moves{};
+    std::int64_t white_milliseconds{};
+    std::int64_t black_milliseconds{};
+    std::string status{"started"};
+    std::string winner{};
+    bool white_offers_draw{};
+    bool black_offers_draw{};
+
+    bool is_running() const { return status == "started" || status == "created"; }
+  };
+
+  // One message from the stream of a game; only the parts that it contained are set.
+  struct game_update
+  {
+    std::optional<game> details{};
+    std::optional<game_state> state{};
+    // Seconds until victory can be claimed from an absent opponent, or -1 if they have returned.
+    std::optional<int> claim_seconds{};
+  };
+
+  struct seek
+  {
+    int minutes{};
+    int increment{};
+    bool is_rated{};
+  };
+
+  // An invitation that anyone with its link can accept.
+  struct invite
+  {
+    // Also the ID of the game once it starts.
+    std::string id{};
+    std::string url{};
+  };
+
+  struct puzzle
+  {
+    std::string id{};
+    int rating{};
+    // The game that leads up to it, in SAN from the usual initial position.
+    std::vector<std::string> moves{};
+    // In UCI notation, starting with a move of the user and followed by the replies to them.
+    std::vector<std::string> solution{};
+  };
+
+  // What an attempt has done to the puzzle rating of the user.
+  struct puzzle_result
+  {
+    int rating{};
+    int change{};
+  };
+
+  // Thrown when Lichess asks us to slow down, after which no request should be made for a full minute.
+  struct rate_limited : std::runtime_error
+  {
+    rate_limited() : std::runtime_error{"Rate limited by Lichess, wait a minute"} {}
+  };
+
+  // Thrown when the access token is wrong or missing, or has been revoked.
+  struct token_rejected : std::runtime_error
+  {
+    using std::runtime_error::runtime_error;
+  };
+
+  // Every function blocks until its request ends or is cancelled.
+  class client
+  {
+  public:
+    explicit client(std::string access_token);
+
+    // Used by every request from then on.
+    void set_token(const std::string &access_token);
+
+    account fetch_account(const std::atomic<bool> &cancelled) const;
+    std::vector<game> fetch_ongoing(const std::string &username, const std::atomic<bool> &cancelled) const;
+    // Fetches the most recent games that started no later than a time in milliseconds, or than now if it is zero.
+    std::vector<game> fetch_finished(const std::string &username, const int count, const std::int64_t until,
+                                     const std::atomic<bool> &cancelled) const;
+
+    // Reports the ID of each game that starts (true) or finishes (false), including any already being played.
+    void stream_events(const std::function<void(const std::string &, bool)> &on_game,
+                       const std::atomic<bool> &cancelled) const;
+    void stream_game(const std::string &id, const std::string &username,
+                     const std::function<void(const game_update &)> &on_update,
+                     const std::atomic<bool> &cancelled) const;
+    // Looks for an opponent until one is found, the seek expires, or it is cancelled.
+    void stream_seek(const seek &options, const std::atomic<bool> &cancelled) const;
+
+    // Creates an invite without taking a side in it.
+    invite create_invite(const seek &options, const std::atomic<bool> &cancelled) const;
+    // Joins an invite, as "white" or "black" or whatever is left if the color is empty. The game starts once both
+    // players have done so.
+    void join_invite(const std::string &id, const std::string &color, const std::atomic<bool> &cancelled) const;
+    // Starts a game without a clock against the computer of Lichess, which has levels from 1 to 8, and returns its ID. The
+    // color is "white", "black" or "random".
+    std::string start_computer_game(const int level, const std::string &color,
+                                    const std::atomic<bool> &cancelled) const;
+    void cancel_invite(const std::string &id, const std::atomic<bool> &cancelled) const;
+
+    // Fetches a puzzle that the user has not seen before. The difficulty is relative to their rating, from "easiest" to
+    // "hardest".
+    puzzle fetch_puzzle(const std::string &theme, const std::string &difficulty,
+                        const std::atomic<bool> &cancelled) const;
+    puzzle_result submit_puzzle(const std::string &theme, const std::string &id, const bool is_solved,
+                                const bool is_rated, const std::atomic<bool> &cancelled) const;
+
+    // Performs an action such as "move/e2e4" or "resign" in a game.
+    void act(const std::string &id, const std::string &action, const std::atomic<bool> &cancelled) const;
+
+  private:
+    std::string send(const std::string &path, const std::string &accept, const std::atomic<bool> &cancelled,
+                     const std::optional<std::string> &form = {},
+                     const std::function<void(const std::string &)> &on_line = {},
+                     const std::string &form_type = "application/x-www-form-urlencoded") const;
+
+    mutable std::mutex mutex{};
+    std::string token{};
+  };
+}

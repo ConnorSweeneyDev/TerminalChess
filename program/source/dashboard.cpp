@@ -1651,15 +1651,17 @@ namespace
       }
     }
 
+    // The part of the hint about Esc sits at the right edge, any other keys stay at the left.
     static Element popup(const int width, Element title, Element detail, Element content, const std::string &hint)
     {
+      const auto split{std::min(hint.find("Esc "), hint.size())};
       return vbox({
                text(""),
                hbox({text("   "), std::move(title) | bold, filler(), std::move(detail), text("   ")}),
                text(""),
                std::move(content),
                text(""),
-               hbox({text("   "), faint(hint)}),
+               hbox({text("   "), faint(hint.substr(0, split)), filler(), faint(hint.substr(split)), text("   ")}),
                text(""),
              }) |
              color(text_color()) | bgcolor(panel_color()) | ftxui::size(WIDTH, EQUAL, std::min(width, Terminal::Size().dimx)) |

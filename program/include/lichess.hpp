@@ -89,6 +89,8 @@ namespace lichess
     int minutes{};
     int increment{};
     bool is_rated{};
+    // What to play as when challenging a user, "white" or "black", or empty for either.
+    std::string color{};
   };
 
   // An invitation that anyone with its link can accept.
@@ -97,6 +99,24 @@ namespace lichess
     // Also the ID of the game once it starts.
     std::string id{};
     std::string url{};
+  };
+
+  // A game that one user has asked another for.
+  struct challenge
+  {
+    // Also the ID of the game once it starts.
+    std::string id{};
+    player challenger{};
+    // The username of whoever is challenged, or empty if that can be anyone.
+    std::string recipient{};
+    std::string variant{};
+    std::string speed{};
+    // What the challenger chose to play as: "white", "black" or "random".
+    std::string color{};
+    // Seconds, which are only there if the game has a clock.
+    std::optional<int> limit{};
+    int increment{};
+    bool is_rated{};
   };
 
   struct puzzle
@@ -143,8 +163,10 @@ namespace lichess
     std::vector<game> fetch_finished(const std::string &username, const int count, const std::int64_t until,
                                      const std::atomic<bool> &cancelled) const;
 
-    // Reports the ID of each game that starts (true) or finishes (false), including any already being played.
+    // Reports the ID of each game that starts (true) or finishes (false), and each challenge that is made (true) or
+    // withdrawn or declined (false) by or to the user. This includes any that are already there.
     void stream_events(const std::function<void(const std::string &, bool)> &on_game,
+                       const std::function<void(const challenge &, bool)> &on_challenge,
                        const std::atomic<bool> &cancelled) const;
     void stream_game(const std::string &id, const std::string &username,
                      const std::function<void(const game_update &)> &on_update,
@@ -162,6 +184,12 @@ namespace lichess
     std::string start_computer_game(const int level, const std::string &color,
                                     const std::atomic<bool> &cancelled) const;
     void cancel_invite(const std::string &id, const std::atomic<bool> &cancelled) const;
+    // Challenges a user and waits for their answer, which is "accepted", "declined" or "canceled", or empty if the wait
+    // ended without one. The challenge expires soon after that. Its ID is reported as soon as it is known.
+    std::string challenge_user(const std::string &username, const seek &options,
+                               const std::function<void(const std::string &)> &on_created,
+                               const std::atomic<bool> &cancelled) const;
+    void decline_challenge(const std::string &id, const std::atomic<bool> &cancelled) const;
 
     // Fetches a puzzle that the user has not seen before. The difficulty is relative to their rating, from "easiest" to
     // "hardest".

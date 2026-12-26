@@ -2,7 +2,7 @@
 
 #include <string>
 
-// The page of Lichess that creates access tokens, with everything ticked that the program needs.
+// The page of Lichess that creates access tokens, with the permissions of the program already ticked.
 extern const std::string token_creation_page;
 
 // The Lichess access token that was saved by an earlier launch, or empty.

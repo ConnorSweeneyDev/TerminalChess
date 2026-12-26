@@ -40,6 +40,7 @@
 #include "move_input.hpp"
 #include "position.hpp"
 #include "practice_engine.hpp"
+#include "qr_code.hpp"
 #include "review.hpp"
 #include "reviewer.hpp"
 #include "session.hpp"
@@ -229,6 +230,87 @@ namespace
     return {};
   }
 
+  struct reusable_link
+  {
+    std::string username{};
+    // As in the form, or empty if the link leaves it open.
+    std::string time{};
+    std::optional<bool> is_rated{};
+    // What the player who opens the link gets, or empty for either.
+    std::string color{};
+    // Whether it asks for something that cannot be played here.
+    bool is_unsupported{};
+  };
+
+  // Reads links such as the one below.
+  std::optional<reusable_link> parse_reusable_link(const std::string &input)
+  {
+    constexpr std::string_view host{"lichess.org/?"};
+    const auto start{input.find(host)};
+    if (start == std::string::npos) return {};
+    const auto query{input.substr(start + host.size())};
+    reusable_link result{};
+    std::string minutes{};
+    std::string increment{"0"};
+    std::istringstream parameters{query.substr(0, query.find('#'))};
+    for (std::string parameter{}; std::getline(parameters, parameter, '&');)
+    {
+      const auto split{parameter.find('=')};
+      if (split == std::string::npos) continue;
+      const auto key{parameter.substr(0, split)};
+      const auto value{parameter.substr(split + 1)};
+      if (key == "user")
+        result.username = value;
+      else if (key == "minutesPerSide")
+        // Lichess can write whole minutes as 10.0.
+        minutes = value.ends_with(".0") ? value.substr(0, value.size() - 2) : value;
+      else if (key == "increment")
+        increment = value;
+      else if (key == "gameMode" && (value == "rated" || value == "casual"))
+        result.is_rated = value == "rated";
+      else if (key == "color" && (value == "white" || value == "black"))
+        result.color = value;
+      else if (key == "days" || key == "fen" || (key == "time" && value != "realTime") ||
+               (key == "variant" && value != "standard"))
+        result.is_unsupported = true;
+    }
+    const auto is_username{result.username.size() >= 2 && result.username.size() <= 30 &&
+                           std::ranges::all_of(result.username, [](const unsigned char character)
+                                               { return std::isalnum(character) != 0 || character == '_' ||
+                                                        character == '-'; })};
+    if (!is_username) return {};
+    if (!minutes.empty()) result.time = minutes + "+" + increment;
+    if (!result.time.empty() && !parse_time_control(result.time)) result.is_unsupported = true;
+    return result;
+  }
+
+  // The permanent link of Lichess with which anyone can challenge a user to a game.
+  std::string make_reusable_link(const std::string &username, const lichess::seek &options)
+  {
+    std::string id{username};
+    std::ranges::transform(id, id.begin(), [](const unsigned char character)
+                           { return static_cast<char>(std::tolower(character)); });
+    return std::format("https://lichess.org/?user={}&variant=standard&gameMode={}&minutesPerSide={}&increment={}#friend",
+                       id, options.is_rated ? "rated" : "casual", options.minutes, options.increment);
+  }
+
+  // Lichess only lets apps play games that it calls blitz or slower.
+  bool is_playable(const lichess::challenge &challenge)
+  { return is_supported_variant(challenge.variant) && challenge.speed != "ultraBullet" && challenge.speed != "bullet"; }
+
+  std::string describe_challenge(const lichess::challenge &challenge)
+  {
+    const std::string time{!challenge.limit            ? "without a clock"
+                           : *challenge.limit % 60 == 0 ? std::format("{}+{}", *challenge.limit / 60, challenge.increment)
+                                                        : std::format("{}s+{}", *challenge.limit, challenge.increment)};
+    // The challenger chooses for both.
+    const std::string side{challenge.color == "white"   ? " as black"
+                           : challenge.color == "black" ? " as white"
+                                                        : ""};
+    return time + (challenge.is_rated ? " rated" : " casual") +
+           (is_supported_variant(challenge.variant) ? "" : " " + challenge.variant) + side;
+  }
+
   // Puts a space before each word, and an ellipsis in place of those at the end that do not fit.
   std::string join_fitting(const std::vector<std::string> &words, const std::size_t width)
   {
@@ -367,7 +449,17 @@ namespace
     enum puzzle_row { theme_row, difficulty_row, puzzle_mode_row, puzzle_row_count };
     enum class side { random, white, black };
     enum practice_row { opponent_row, strength_row, side_row, practice_row_count };
-    enum form_row { time_row, mode_row, find_row, invite_row, join_row, form_row_count };
+    enum form_row
+    {
+      time_row,
+      mode_row,
+      find_row,
+      invite_row,
+      reusable_row,
+      join_row,
+      user_row,
+      form_row_count
+    };
 
     // ---- The board ----
 
@@ -641,6 +733,7 @@ namespace
       if (!token) return;
       client.set_token(*token);
       account.retry();
+      events.restart();
       needs_token = false;
       if (opened == panel::token) close();
       message = save_access_token(*token) ? "Connected to Lichess"
@@ -669,10 +762,15 @@ namespace
         account.check_ongoing();
         if (has_started) start_expected(id);
       }
+      receive_challenges();
       // In case the event was missed.
       if (const auto id{invites.snapshot().id};
           !id.empty() && std::ranges::find(overview->ongoing, id, &lichess::game::id) != overview->ongoing.end())
         start_expected(id);
+      // Otherwise the panel shows it.
+      if (const auto error{invites.snapshot().error}; std::exchange(invite_error, error) != error && !error.empty() &&
+                                                      opened != panel::live)
+        message = error;
       if (const auto computer{computer_games.snapshot()}; computer.has_started)
       {
         computer_games.finish();
@@ -902,12 +1000,96 @@ namespace
       }
     }
 
+    void challenge_user()
+    {
+      const auto options{read_form(180, 60)};
+      if (!options) return;
+      if (username_text.size() < 2)
+        form_error = "Enter a username first";
+      else
+        invites.challenge(username_text, *options);
+    }
+
+    void copy_reusable_link()
+    {
+      const auto options{read_form(180, 60)};
+      if (!options) return;
+      if (!overview->account)
+        form_error = "Not connected to Lichess";
+      else if (copy_to_clipboard(make_reusable_link(overview->account->username, *options)))
+        is_reusable_copied = true;
+      else
+        form_error = "The link could not be copied";
+    }
+
+    // Keeps the same challenge selected, wherever it is in the list by now.
+    void receive_challenges()
+    {
+      const auto selected_challenge{find_selected_challenge()};
+      const auto id{selected_challenge ? selected_challenge->id : std::string{}};
+      challenges = events.challenges();
+      std::erase_if(challenges, [this](const auto &challenge)
+                    { return !overview->account || challenge.recipient != overview->account->username; });
+      if (form_selected < form_row_count) return;
+      const auto found{std::ranges::find(challenges, id, &lichess::challenge::id)};
+      form_selected = found == challenges.end() ? static_cast<int>(join_row)
+                                                : form_row_count + static_cast<int>(found - challenges.begin());
+    }
+
+    // The challenges follow the other rows of the form.
+    const lichess::challenge *find_selected_challenge() const
+    {
+      const auto index{form_selected - form_row_count};
+      return index >= 0 && index < static_cast<int>(challenges.size()) ? &challenges.at(index) : nullptr;
+    }
+
+    void answer_challenge(const lichess::challenge &challenge, const bool is_accepting)
+    {
+      if (is_accepting && !is_playable(challenge))
+      {
+        form_error = "Only standard games of 3 minutes or longer work here";
+        return;
+      }
+      const auto id{challenge.id};
+      events.dismiss(id);
+      receive_challenges();
+      if (is_accepting)
+        invites.join(id, {});
+      else
+        invites.decline(id);
+    }
+
     void join_invite()
     {
-      if (const auto link{parse_invite(link_text)})
+      if (const auto reusable{parse_reusable_link(link_text)})
+        challenge_with(*reusable);
+      else if (const auto link{parse_invite(link_text)})
         invites.join(link->id, link->color);
       else
         form_error = link_text.empty() ? "Paste a link first" : "This is not a Lichess invite";
+    }
+
+    // Sends the challenge that opening the link on Lichess would. The form takes over its settings, and decides whatever
+    // the link leaves open.
+    void challenge_with(const reusable_link &link)
+    {
+      if (link.is_unsupported)
+      {
+        form_error = "Only standard games with a clock work here";
+        return;
+      }
+      const auto previous_time{time_text};
+      const auto was_rated{is_rated};
+      if (!link.time.empty()) time_text = link.time;
+      is_rated = link.is_rated.value_or(is_rated);
+      if (auto options{read_form(180, 60)})
+      {
+        options->color = link.color;
+        invites.challenge(link.username, *options);
+        return;
+      }
+      time_text = previous_time;
+      is_rated = was_rated;
     }
 
     // ---- Panels ----
@@ -919,6 +1101,7 @@ namespace
       form_selected = find_row;
       link_text.clear();
       is_time_untouched = true;
+      is_reusable_copied = false;
       if (next == panel::review)
       {
         const auto state{game_reviewer.snapshot()};
@@ -1003,7 +1186,7 @@ namespace
       switch (opened)
       {
         case panel::info:
-          if (event == Event::Return) close();
+          if (event == Event::Return) open(panel::token);
           return true;
         case panel::games: return handle_games(event);
         case panel::live: return handle_form(event);
@@ -1101,17 +1284,24 @@ namespace
         return true;
       }
 
+      is_reusable_copied = false;
       if (event == Event::ArrowUp)
         form_selected = std::max(form_selected - 1, 0);
       else if (event == Event::ArrowDown)
-        form_selected = std::min(form_selected + 1, form_row_count - 1);
+        form_selected = std::min(form_selected + 1, form_row_count + static_cast<int>(challenges.size()) - 1);
       else if (event == Event::Return)
       {
         form_error.clear();
-        if (form_selected == join_row)
+        if (const auto *const challenge{find_selected_challenge()})
+          answer_challenge(*challenge, true);
+        else if (form_selected == join_row)
           join_invite();
+        else if (form_selected == user_row)
+          challenge_user();
         else if (form_selected == invite_row)
           create_invite();
+        else if (form_selected == reusable_row)
+          copy_reusable_link();
         else
           find_opponent();
       }
@@ -1121,9 +1311,19 @@ namespace
       else if (event == Event::Backspace)
       {
         form_error.clear();
+        if (const auto *const challenge{find_selected_challenge()})
+        {
+          answer_challenge(*challenge, false);
+          return true;
+        }
         if (form_selected == join_row)
         {
           if (!link_text.empty()) link_text.pop_back();
+          return true;
+        }
+        if (form_selected == user_row)
+        {
+          if (!username_text.empty()) username_text.pop_back();
           return true;
         }
         form_selected = time_row;
@@ -1249,6 +1449,20 @@ namespace
     {
       form_error.clear();
       const auto is_time{character.find_first_not_of("0123456789+") == std::string::npos};
+      if (form_selected == user_row)
+      {
+        if (character != ":" && character != "/" && character != ".")
+        {
+          const auto is_allowed{character.size() == 1 &&
+                                (std::isalnum(static_cast<unsigned char>(character.front())) != 0 ||
+                                 character == "_" || character == "-")};
+          if (is_allowed && username_text.size() < 30) username_text += character;
+          return;
+        }
+        // Usernames do not have these, so it is a link that is being pasted.
+        link_text = std::exchange(username_text, {});
+        form_selected = join_row;
+      }
       // Only links have letters, so one can be pasted no matter what is selected.
       if (form_selected == join_row || !is_time)
       {
@@ -1684,7 +1898,8 @@ namespace
       const auto &user{overview->account};
       if (!user)
         return popup(46, text("Account"), text(""),
-                     faint("   " + (overview->error.empty() ? "Connecting to Lichess" : overview->error)), "Esc closes");
+                     faint("   " + (overview->error.empty() ? "Connecting to Lichess" : overview->error)),
+                     "Enter replaces the token   Esc closes");
       const auto shade{[](const int value) { return value < 0 ? loss_color() : value > 0 ? win_color() : faint_color(); }};
       Elements rows{};
       for (const auto &rating : user->ratings)
@@ -1710,7 +1925,7 @@ namespace
                    hbox({text(std::format("{}W ", user->wins)) | color(win_color()),
                          faint(std::format("{}D ", user->draws)),
                          text(std::format("{}L", user->losses)) | color(loss_color())}),
-                   vbox(std::move(rows)), "Esc closes");
+                   vbox(std::move(rows)), "Enter replaces the token   Esc closes");
     }
 
     static int list_height() { return std::clamp(Terminal::Size().dimy - 12, 4, 24); }
@@ -1899,8 +2114,8 @@ namespace
                            text("   ")}) |
                        bgcolor(selection_color()),
                    }, form_error.empty() ? state.error : form_error),
-                   token_text.empty() ? "Enter opens the page   Esc continues without"
-                                      : "Enter connects   Esc continues without");
+                   std::string{token_text.empty() ? "Enter opens the page" : "Enter connects"} +
+                     (needs_token ? "   Esc continues without" : "   Esc closes"));
     }
 
     Element render_puzzle() const
@@ -1946,35 +2161,90 @@ namespace
                     vbox({
                       text("   " + invite.url) | bold,
                       text(""),
-                      notice(is_link_copied ? "Copied, now send it to your friend." : "Send this to your friend."),
+                      render_qr_code(invite.url),
+                      text(""),
+                      notice(is_link_copied ? "Copied, now send it to your friend or let them scan it."
+                                            : "Send this to your friend or let them scan it."),
                       faint("   It starts when they open it, even with this closed."),
                     }),
                     "Enter copies again   Backspace withdraws   Esc closes");
+      if (!invite.challenged.empty())
+        return show(time_text + (is_rated ? " rated" : " casual"),
+                    vbox({
+                      notice("Waiting for " + invite.challenged + " to accept"),
+                      faint("   It starts when they do, even with this closed."),
+                    }),
+                    "Backspace withdraws   Esc closes");
       if (!invite.id.empty())
         return show("", notice("Joined, waiting for the game to start"), "Backspace stops waiting   Esc closes");
 
       const auto is_mode{form_selected == mode_row};
       const auto is_joining{form_selected == join_row};
+      const auto is_naming{form_selected == user_row};
       // The end of a link is what differs, so that is the part to keep in sight.
       constexpr std::size_t visible{34};
       const auto link{link_text.size() > visible ? "…" + link_text.substr(link_text.size() - visible) : link_text};
       const auto &error{!form_error.empty() ? form_error : !seek_error.empty() ? seek_error : invite.error};
+      Elements rows{
+        render_form_row(time_row, "Time control",
+                        text(time_text + (form_selected == time_row ? "_" : "")) | bold),
+        render_form_row(mode_row, "Mode", render_choice(is_rated ? "Rated" : "Casual", is_mode)),
+        text(""),
+        render_form_row(find_row, "Find a random opponent", text("")),
+        render_form_row(invite_row, "Create an invite link and QR code", faint("single use")),
+        render_form_row(reusable_row, "Copy a reusable link",
+                        is_reusable_copied ? text("Copied") | color(accent_color())
+                                           : faint("anyone can challenge you")),
+        render_form_row(join_row, "Use an existing link",
+                        link_text.empty() && !is_joining ? faint("paste it here")
+                                                         : text(link + (is_joining ? "_" : "")) | bold),
+        render_form_row(user_row, "Challenge a user",
+                        username_text.empty() && !is_naming
+                          ? faint("type their name")
+                          : text(username_text + (is_naming ? "_" : "")) | bold),
+      };
+      add_challenges(rows);
       return show("",
-                  with_error({
-                    render_form_row(time_row, "Time control",
-                                    text(time_text + (form_selected == time_row ? "_" : "")) | bold),
-                    render_form_row(mode_row, "Mode", render_choice(is_rated ? "Rated" : "Casual", is_mode)),
-                    text(""),
-                    render_form_row(find_row, "Find a random opponent", text("")),
-                    render_form_row(invite_row, "Create an invite link", text("")),
-                    render_form_row(join_row, "Join with a link",
-                                    link_text.empty() && !is_joining ? faint("paste it here")
-                                                                     : text(link + (is_joining ? "_" : "")) | bold),
-                  }, error),
-                  std::string{is_joining                    ? "Enter joins the game"
-                              : form_selected == invite_row ? "Enter copies a link"
+                  with_error(std::move(rows), error),
+                  std::string{find_selected_challenge() ? "Enter accepts   Backspace declines"
+                              : is_joining && parse_reusable_link(link_text) ? "Enter sends the challenge"
+                              : is_joining                  ? "Enter joins the game"
+                              : is_naming                   ? "Enter sends the challenge"
+                              : form_selected == invite_row || form_selected == reusable_row ? "Enter copies a link"
                                                             : "Enter finds a match"} +
                     "   Esc closes");
+    }
+
+    static Element render_qr_code(const std::string &content)
+    {
+      // Everything else in the panel.
+      constexpr std::size_t other_rows{11};
+      const auto drawn{draw_qr_code(content)};
+      if (drawn.size() + other_rows > static_cast<std::size_t>(Terminal::Size().dimy))
+        return faint("   Make the window taller to see the QR code.");
+      Elements rows{};
+      for (const auto &row : drawn) rows.push_back(text(row));
+      return vbox(std::move(rows)) | color(Color::RGB(0, 0, 0)) | bgcolor(Color::RGB(255, 255, 255)) | hcenter;
+    }
+
+    // Lists the challenges to the user, as many as fit around the one that is selected.
+    void add_challenges(Elements &rows) const
+    {
+      constexpr int most_shown{5};
+      if (challenges.empty()) return;
+      const auto count{static_cast<int>(challenges.size())};
+      const auto shown_count{std::min(count, most_shown)};
+      const auto first{std::clamp(form_selected - form_row_count - most_shown / 2, 0, count - shown_count)};
+      rows.push_back(text(""));
+      rows.push_back(hbox({faint("   Challenges"), filler(),
+                           faint(count > shown_count ? std::format("{} in total", count) : ""), text("   ")}));
+      for (int index{first}; index < first + shown_count; ++index)
+      {
+        const auto &challenge{challenges.at(index)};
+        const auto description{describe_challenge(challenge)};
+        rows.push_back(render_form_row(form_row_count + index, format_player(challenge.challenger),
+                                       is_playable(challenge) ? text(description) : faint(description)));
+      }
     }
 
     source shown{source::analysis};
@@ -2002,6 +2272,12 @@ namespace
     bool is_time_untouched{true};
     bool is_rated{true};
     std::string link_text{};
+    std::string username_text{};
+    bool is_reusable_copied{};
+    // Those to the user that they have not answered, from oldest to newest.
+    std::vector<lichess::challenge> challenges{};
+    // The last error that was seen, to notice new ones.
+    std::string invite_error{};
     std::string form_error{};
     std::string copied_link{};
     bool is_link_copied{};

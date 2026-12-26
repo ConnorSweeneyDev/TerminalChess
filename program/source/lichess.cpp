@@ -70,6 +70,30 @@ namespace
     return {get_string(object, "name", fallback), get_integer(object, "rating")};
   }
 
+  lichess::challenge parse_challenge(const json &object)
+  {
+    const auto challenger{get_object(object, "challenger")};
+    const auto time_control{get_object(object, "timeControl")};
+    lichess::challenge result{};
+    result.id = get_string(object, "id");
+    result.challenger = {get_string(challenger, "name", "Anonymous"), get_integer(challenger, "rating")};
+    result.recipient = get_string(get_object(object, "destUser"), "name");
+    result.variant = get_string(get_object(object, "variant"), "key", "standard");
+    result.speed = get_string(object, "speed");
+    result.color = get_string(object, "color", "random");
+    if (get_string(time_control, "type") == "clock") result.limit = get_integer(time_control, "limit");
+    result.increment = get_integer(time_control, "increment");
+    result.is_rated = get_boolean(object, "rated");
+    return result;
+  }
+
+  std::string format_options(const lichess::seek &options)
+  {
+    return "rated=" + std::string{options.is_rated ? "true" : "false"} +
+           "&clock.limit=" + std::to_string(options.minutes * 60) +
+           "&clock.increment=" + std::to_string(options.increment);
+  }
+
   lichess::game_state parse_state(const json &object)
   {
     return {split_words(get_string(object, "moves")), get_long(object, "wtime"),       get_long(object, "btime"),
@@ -167,15 +191,18 @@ namespace lichess
   }
 
   void client::stream_events(const std::function<void(const std::string &, bool)> &on_game,
+                             const std::function<void(const challenge &, bool)> &on_challenge,
                              const std::atomic<bool> &cancelled) const
   {
     send("/api/stream/event", "application/x-ndjson", cancelled, {},
-         [&on_game](const std::string &line)
+         [&on_game, &on_challenge](const std::string &line)
          {
            const auto event{json::parse(line)};
            const auto type{get_string(event, "type")};
            if (type == "gameStart" || type == "gameFinish")
              on_game(get_string(get_object(event, "game"), "gameId"), type == "gameStart");
+           else if (type == "challenge" || type == "challengeCanceled" || type == "challengeDeclined")
+             on_challenge(parse_challenge(get_object(event, "challenge")), type == "challenge");
          });
   }
 
@@ -224,10 +251,8 @@ namespace lichess
 
   invite client::create_invite(const seek &options, const std::atomic<bool> &cancelled) const
   {
-    const auto data{json::parse(send("/api/challenge/open", "application/json", cancelled,
-                                     "rated=" + std::string{options.is_rated ? "true" : "false"} +
-                                       "&clock.limit=" + std::to_string(options.minutes * 60) +
-                                       "&clock.increment=" + std::to_string(options.increment)))};
+    const auto data{
+      json::parse(send("/api/challenge/open", "application/json", cancelled, format_options(options)))};
     return {get_string(data, "id"), get_string(data, "url")};
   }
 
@@ -247,6 +272,27 @@ namespace lichess
 
   void client::cancel_invite(const std::string &id, const std::atomic<bool> &cancelled) const
   { send("/api/challenge/" + id + "/cancel", "application/json", cancelled, ""); }
+
+  std::string client::challenge_user(const std::string &username, const seek &options,
+                                     const std::function<void(const std::string &)> &on_created,
+                                     const std::atomic<bool> &cancelled) const
+  {
+    std::string answer{};
+    // Without the stream, the challenge would expire after 20 seconds.
+    send("/api/challenge/" + username, "application/x-ndjson", cancelled,
+         format_options(options) + "&keepAliveStream=true" +
+           (options.color.empty() ? "" : "&color=" + options.color),
+         [&](const std::string &line)
+         {
+           const auto data{json::parse(line)};
+           if (const auto id{get_string(data, "id")}; !id.empty()) on_created(id);
+           if (const auto done{get_string(data, "done")}; !done.empty()) answer = done;
+         });
+    return answer;
+  }
+
+  void client::decline_challenge(const std::string &id, const std::atomic<bool> &cancelled) const
+  { send("/api/challenge/" + id + "/decline", "application/json", cancelled, "reason=generic"); }
 
   puzzle client::fetch_puzzle(const std::string &theme, const std::string &difficulty,
                               const std::atomic<bool> &cancelled) const

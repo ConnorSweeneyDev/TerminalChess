@@ -157,13 +157,13 @@ void csb::configure()
   csb::source_files = csb::choose_files({"program/source"});
   const std::string debug_suffix{csb::target_configuration == RELEASE ? "" : "-d"};
   if (csb::host_platform == WINDOWS)
-    csb::libraries = {"stockfish", "ftxui-component", "ftxui-dom", "ftxui-screen", "libcurl" + debug_suffix,
-                      "zs",        "kernel32",        "user32",    "shell32",      "advapi32",
+    csb::libraries = {"stockfish", "ftxui-component", "ftxui-dom", "ftxui-screen", "nayuki-qr-code-generator",
+                      "libcurl" + debug_suffix, "zs",        "kernel32",        "user32",    "shell32",      "advapi32",
                       "ws2_32",    "crypt32",         "secur32",   "bcrypt",       "iphlpapi",
                       "winmm"};
   else if (csb::host_platform == LINUX)
-    csb::libraries = {"stockfish", "ftxui-component", "ftxui-dom", "ftxui-screen", "curl" + debug_suffix,
-                      "ssl",       "crypto",          "z",         "pthread",      "dl",
+    csb::libraries = {"stockfish", "ftxui-component", "ftxui-dom", "ftxui-screen", "nayuki-qr-code-generator",
+                      "curl" + debug_suffix, "ssl",       "crypto",          "z",         "pthread",      "dl",
                       "m",         "c"};
 }
 
@@ -180,6 +180,7 @@ int csb::build()
                                      {
                                        "ftxui",
                                        "nlohmann-json",
+                                       "nayuki-qr-code-generator",
                                        {
                                          {"name", "curl"},
                                          {"default-features", false},

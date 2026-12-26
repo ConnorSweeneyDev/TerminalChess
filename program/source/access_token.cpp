@@ -8,8 +8,10 @@
 
 #include "terminal.hpp"
 
-const std::string token_creation_page{"https://lichess.org/account/oauth/token/create?scopes[]=board:play"
-                                      "&scopes[]=puzzle:read&scopes[]=puzzle:write&description=Terminal+chess"};
+const std::string token_creation_page{"https://lichess.org/account/oauth/token/create?scopes[]=challenge:read"
+                                      "&scopes[]=challenge:write&scopes[]=puzzle:read&scopes[]=puzzle:write"
+                                      "&scopes[]=tournament:read&scopes[]=tournament:write&scopes[]=board:play"
+                                      "&scopes[]=engine:read&scopes[]=engine:write&description=Terminal+chess"};
 
 namespace
 {

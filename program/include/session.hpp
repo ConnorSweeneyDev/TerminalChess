@@ -108,7 +108,7 @@ namespace session
     std::thread worker{};
   };
 
-  // Listens for games starting and finishing anywhere on the account.
+  // Listens for games starting and finishing anywhere on the account, and for challenges.
   class event_listener
   {
   public:
@@ -119,8 +119,14 @@ namespace session
     event_listener(event_listener &&) = delete;
     event_listener &operator=(event_listener &&) = delete;
 
+    // Listens again, which is needed after the access token has changed.
+    void restart();
     // The games that have started (true) or finished (false) since this was last called.
     std::vector<std::pair<std::string, bool>> take();
+    // The challenges by and to the user that have not been answered, from oldest to newest.
+    std::vector<lichess::challenge> challenges() const;
+    // Forgets a challenge, without waiting for Lichess to confirm that it has been answered.
+    void dismiss(const std::string &id);
 
   private:
     void work();
@@ -128,9 +134,12 @@ namespace session
     const lichess::client &client;
     std::function<void()> on_change{};
     std::atomic<bool> stopping{};
-    std::mutex mutex{};
+    // Ends the current stream, but not the thread.
+    std::atomic<bool> cancelled{};
+    mutable std::mutex mutex{};
     std::condition_variable wake{};
     std::vector<std::pair<std::string, bool>> events{};
+    std::vector<lichess::challenge> open_challenges{};
     std::thread worker{};
   };
 
@@ -171,7 +180,7 @@ namespace session
     std::thread worker{};
   };
 
-  // Creates invites for other players or joins theirs, and starts games against the computer of Lichess.
+  // Creates invites for other players or joins theirs, challenges users or answers them, and starts games against the computer of Lichess.
   class inviter
   {
   public:
@@ -186,11 +195,14 @@ namespace session
       std::string error{};
       // Whether the game does not have to be waited for, since the computer is always ready.
       bool has_started{};
+      // The user who has yet to answer a challenge that was sent from here.
+      std::string challenged{};
 
       bool is_waiting() const { return !id.empty() && !is_busy; }
     };
 
     inviter(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    // Withdraws a challenge that has not been answered, unless that takes too long.
     ~inviter();
     inviter(const inviter &) = delete;
     inviter &operator=(const inviter &) = delete;
@@ -199,9 +211,12 @@ namespace session
 
     // These do nothing while another request is busy.
     void create(const lichess::seek &options);
+    // Also accepts a challenge.
     void join(const std::string &id, const std::string &color);
+    void challenge(const std::string &username, const lichess::seek &options);
+    void decline(const std::string &id);
     void play_computer(const int level, const std::string &color);
-    // Withdraws an invite that was created here, or stops waiting for one that was joined.
+    // Withdraws an invite or a challenge that was created here, or stops waiting for one that was joined.
     void cancel();
     // Has to be called once the game has started.
     void finish();
@@ -211,11 +226,22 @@ namespace session
     // Returns the state to end up in.
     using request = std::function<status()>;
     void begin(const std::string &id, request next);
+    status await_answer(const std::string &username, const lichess::seek &options);
     void work();
 
     const lichess::client &client;
     std::function<void()> on_change{};
     std::atomic<bool> stopping{};
+    // Stops waiting for the answer to a challenge.
+    std::atomic<bool> cancelled{};
+    bool is_withdrawing{};
+    // Whether the thread is done, and whether it has used up the time that it had for that.
+    bool has_stopped{};
+    std::atomic<bool> is_overdue{};
+    // Increases with each request and once a game has started, after which earlier requests have no say in the state.
+    std::uint64_t generation{};
+    std::uint64_t wanted_generation{};
+    std::uint64_t running_generation{};
     mutable std::mutex mutex{};
     std::condition_variable wake{};
     request wanted{};

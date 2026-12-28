@@ -1,4 +1,4 @@
-# Chess
+# TerminalChess
 A terminal client for [Lichess](https://lichess.org) with [Stockfish](https://stockfishchess.org) built in.
 
 ## Requirements

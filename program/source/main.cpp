@@ -5,6 +5,11 @@
 #include "access_token.hpp"
 #include "dashboard.hpp"
 
+#ifdef _MSC_VER
+// Stockfish's search can need more than the 1 MB of stack that Windows gives threads by default.
+#pragma comment(linker, "/STACK:8388608")
+#endif
+
 int main()
 {
   try

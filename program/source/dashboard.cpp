@@ -191,6 +191,20 @@ namespace
     return std::pair{*minutes, *increment};
   }
 
+  // The time control and mode of the most recent game, leaving out any that could not be played from here.
+  lichess::seek find_last_played(const std::vector<lichess::game> &games)
+  {
+    // Games go from newest to oldest.
+    const auto last{std::ranges::find_if(games,
+                                         [](const auto &game)
+                                         {
+                                           return game.variant == "standard" && game.limit && *game.limit % 60 == 0 &&
+                                                  *game.limit + game.increment * 40 >= 180;
+                                         })};
+    if (last == games.end()) return {10, 5, true, {}};
+    return {*last->limit / 60, last->increment, last->is_rated, {}};
+  }
+
   // Stockfish can imitate anything in between as well, but choosing from every number would take forever. The last one is
   // its full strength.
   constexpr std::array<std::optional<int>, 21> practice_elos{
@@ -739,6 +753,12 @@ namespace
           open(panel::token);
         }
         needs_token = overview->is_token_rejected;
+        if (is_form_untouched)
+        {
+          const auto last{find_last_played(*overview->finished)};
+          time_text = std::format("{}+{}", last.minutes, last.increment);
+          is_rated = last.is_rated;
+        }
         for (std::size_t index{}; index < game_count(); ++index)
           if (listed_game(index)->id == selected_id) selected = index;
         select_game(selected);
@@ -961,7 +981,10 @@ namespace
       else if (time_control->second > longest_increment)
         form_error = std::format("The increment can be up to {}", longest_increment);
       else
+      {
+        is_form_untouched = false;
         return lichess::seek{time_control->first, time_control->second, is_rated};
+      }
       return {};
     }
 
@@ -1340,7 +1363,10 @@ namespace
       }
       else if (form_selected == mode_row &&
                (event == Event::Character(' ') || event == Event::ArrowLeft || event == Event::ArrowRight))
+      {
         is_rated = !is_rated;
+        is_form_untouched = false;
+      }
       else if (event == Event::Backspace)
       {
         form_error.clear();
@@ -1362,6 +1388,7 @@ namespace
         form_selected = time_row;
         if (!time_text.empty()) time_text.pop_back();
         is_time_untouched = false;
+        is_form_untouched = false;
       }
       else if (event.is_character())
         type_in_form(event.character());
@@ -1507,6 +1534,7 @@ namespace
       {
         form_selected = time_row;
         if (std::exchange(is_time_untouched, false)) time_text.clear();
+        is_form_untouched = false;
         if (time_text.size() < 7) time_text += character;
       }
     }
@@ -2379,8 +2407,11 @@ namespace
 
     int form_selected{};
     std::string time_text{"10+5"};
+    // Whether typing replaces the time, which is the case each time that the panel opens.
     bool is_time_untouched{true};
     bool is_rated{true};
+    // Whether the time and mode are still those of the last game that was played, instead of what was last chosen here.
+    bool is_form_untouched{true};
     std::string link_text{};
     std::string username_text{};
     bool is_reusable_copied{};

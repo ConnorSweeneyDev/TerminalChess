@@ -72,6 +72,10 @@ namespace lichess
     outcome result{outcome::ongoing};
     // Milliseconds since the Unix epoch.
     std::int64_t created_at{};
+    // Seconds, which are only there if the game has a clock. Only finished games have these and whether they were rated.
+    std::optional<int> limit{};
+    int increment{};
+    bool is_rated{};
     // Finished games have an initial position and moves in SAN; ongoing games only have their current position.
     std::string fen{};
     std::vector<std::string> moves{};

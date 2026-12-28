@@ -40,7 +40,8 @@ blunders (`??`) in the list of moves and on the board. It runs locally with the 
 results differ slightly as the evaluations are not the same. Closing its panel lets it continue in the background.
 
 Lichess only pairs apps with strangers for games of 8 minutes or longer, and lets them play invited games of 3 minutes
-or longer, counting 40 seconds per second of increment.
+or longer, counting 40 seconds per second of increment. The time control and mode start out as those of the last game
+that could have been started from here, or 10+5 rated if there is none.
 
 Puzzles come from Lichess, and update the puzzle rating of the account unless they are casual. As over there, only the
 first attempt counts. Ctrl+R twice gives up and shows the solution, and Enter continues with the next puzzle.

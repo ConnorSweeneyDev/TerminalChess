@@ -206,6 +206,12 @@ namespace lichess
       result.status = get_string(item, "status");
       result.opening = get_string(get_object(item, "opening"), "name");
       result.created_at = get_long(item, "createdAt");
+      if (const auto time_control{get_object(item, "clock")}; !time_control.empty())
+      {
+        result.limit = get_integer(time_control, "initial");
+        result.increment = get_integer(time_control, "increment");
+      }
+      result.is_rated = get_boolean(item, "rated");
       const auto players{get_object(item, "players")};
       result.white = parse_player(get_object(players, "white"));
       result.black = parse_player(get_object(players, "black"));

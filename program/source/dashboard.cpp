@@ -382,20 +382,6 @@ namespace
     return difficulties;
   }
 
-  // How many games in a row were won (positive) or lost (negative) most recently.
-  int current_streak(const std::vector<lichess::game> &games)
-  {
-    int streak{};
-    for (const auto &game : games)
-    {
-      if (game.status == "aborted" || game.status == "noStart") continue;
-      const auto step{game.result == lichess::outcome::win ? 1 : game.result == lichess::outcome::loss ? -1 : 0};
-      if (step == 0 || streak * step < 0) break;
-      streak += step;
-    }
-    return streak;
-  }
-
   std::string describe_result(const lichess::game &game)
   {
     if (game.result == lichess::outcome::ongoing) return {};
@@ -1102,6 +1088,7 @@ namespace
       link_text.clear();
       is_time_untouched = true;
       is_reusable_copied = false;
+      is_game_link_copied.reset();
       if (next == panel::review)
       {
         const auto state{game_reviewer.snapshot()};
@@ -1126,6 +1113,36 @@ namespace
       if (opened == panel::puzzle) is_puzzle_wanted = false;
       opened = panel::none;
       update_engine();
+    }
+
+    // The names of those that the user has games in.
+    std::vector<std::string> played_speeds() const
+    {
+      std::vector<std::string> speeds{};
+      if (overview->account)
+        for (const auto &rating : overview->account->ratings)
+          if (rating.is_played()) speeds.push_back(rating.name);
+      return speeds;
+    }
+
+    // The one in the account panel, which is the most played one until another is chosen. Empty without any games.
+    std::string shown_speed() const
+    {
+      const auto speeds{played_speeds()};
+      if (speeds.empty()) return {};
+      if (std::ranges::find(speeds, chosen_speed) != speeds.end()) return chosen_speed;
+      const lichess::rating *most{};
+      for (const auto &rating : overview->account->ratings)
+        if (rating.is_played() && (!most || rating.games > most->games)) most = &rating;
+      return most->name;
+    }
+
+    void show_next_speed()
+    {
+      const auto speeds{played_speeds()};
+      if (speeds.empty()) return;
+      const auto index{std::ranges::find(speeds, shown_speed()) - speeds.begin()};
+      chosen_speed = speeds.at((static_cast<std::size_t>(index) + 1) % speeds.size());
     }
 
     std::size_t game_count() const { return overview->ongoing.size() + overview->finished->size(); }
@@ -1164,6 +1181,7 @@ namespace
         return true;
       }
       previous_message = std::exchange(message, {});
+      is_link_copied_again.reset();
       // Terminals cannot tell Ctrl+I and Tab apart.
       for (const auto &[key, target] : {std::pair{Event::Tab, panel::info}, std::pair{Event::CtrlG, panel::games},
                                         std::pair{Event::CtrlL, panel::live}, std::pair{Event::CtrlC, panel::practice},
@@ -1186,7 +1204,8 @@ namespace
       switch (opened)
       {
         case panel::info:
-          if (event == Event::Return) open(panel::token);
+          if (event == Event::Return) show_next_speed();
+          if (event == Event::Backspace) open(panel::token);
           return true;
         case panel::games: return handle_games(event);
         case panel::live: return handle_form(event);
@@ -1250,6 +1269,7 @@ namespace
     bool handle_games(const Event &event)
     {
       const auto page{static_cast<std::size_t>(list_height())};
+      is_game_link_copied.reset();
       if (event == Event::ArrowUp)
         select_game(selected == 0 ? 0 : selected - 1);
       else if (event == Event::ArrowDown)
@@ -1271,6 +1291,15 @@ namespace
         else
           show_finished(next);
       }
+      else if (event == Event::Backspace)
+      {
+        if (const auto *const listed{listed_game(selected)})
+        {
+          // Lichess shows the board from the side of white unless the link says otherwise.
+          const auto url{"https://lichess.org/" + listed->id + (listed->user_is_white ? "" : "/black")};
+          is_game_link_copied = copy_to_clipboard(url);
+        }
+      }
       return true;
     }
 
@@ -1279,7 +1308,11 @@ namespace
       if (seeks.snapshot().is_active) return true;
       if (const auto invite{invites.snapshot()}; invite.is_busy || !invite.id.empty())
       {
-        if (event == Event::Return && !invite.url.empty()) copy_link(invite.url);
+        if (event == Event::Return && !invite.url.empty())
+        {
+          copy_link(invite.url);
+          is_link_copied_again = is_link_copied;
+        }
         if (event == Event::Backspace || event == Event::Delete) invites.cancel();
         return true;
       }
@@ -1865,21 +1898,46 @@ namespace
       }
     }
 
-    // The part of the hint about Esc sits at the right edge, any other keys stay at the left.
+    // A hint about a key that copies something, which makes way for the result once there is one.
+    static Element render_copy_hint(const std::string &hint, const std::optional<bool> &is_copied)
+    {
+      if (!is_copied) return faint(hint);
+      return *is_copied ? text("Copied") | color(accent_color()) : text("Could not copy") | color(loss_color());
+    }
+
+    // Esc closes every panel, so it is only part of the hint when it does more than that. It then sits at the right edge,
+    // while any other keys stay at the left.
     static Element popup(const int width, Element title, Element detail, Element content, const std::string &hint)
     {
       const auto split{std::min(hint.find("Esc "), hint.size())};
-      return vbox({
-               text(""),
-               hbox({text("   "), std::move(title) | bold, filler(), std::move(detail), text("   ")}),
-               text(""),
-               std::move(content),
-               text(""),
-               hbox({text("   "), faint(hint.substr(0, split)), filler(), faint(hint.substr(split)), text("   ")}),
-               text(""),
-             }) |
-             color(text_color()) | bgcolor(panel_color()) | ftxui::size(WIDTH, EQUAL, std::min(width, Terminal::Size().dimx)) |
-             clear_under | center;
+      return popup(width, std::move(title), std::move(detail), std::move(content),
+                   hint.empty() ? Element{} : hbox({faint(hint.substr(0, split)), filler(), faint(hint.substr(split))}));
+    }
+
+    // Takes a hint of any style, or none at all if it is null. The width is what the content needs, which grows if the hint
+    // needs more than that.
+    static Element popup(int width, Element title, Element detail, Element content, Element hint)
+    {
+      constexpr int hint_padding{6};
+      if (hint)
+      {
+        hint->ComputeRequirement();
+        width = std::max(width, hint->requirement().min_x + hint_padding);
+      }
+      Elements rows{
+        text(""),
+        hbox({text("   "), std::move(title) | bold, filler(), std::move(detail), text("   ")}),
+        text(""),
+        std::move(content),
+        text(""),
+      };
+      if (hint)
+      {
+        rows.push_back(hbox({text("   "), std::move(hint) | flex, text("   ")}));
+        rows.push_back(text(""));
+      }
+      return vbox(std::move(rows)) | color(text_color()) | bgcolor(panel_color()) |
+             ftxui::size(WIDTH, EQUAL, std::min(width, Terminal::Size().dimx)) | clear_under | center;
     }
 
     // Adds whatever went wrong below the rows of a panel, which takes up no space otherwise.
@@ -1893,21 +1951,33 @@ namespace
       return vbox(std::move(rows));
     }
 
+    static std::string capitalise(std::string name)
+    {
+      if (!name.empty()) name.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(name.front())));
+      return name;
+    }
+
+    // The upper part is about the whole account, and the lower part about one speed at a time.
     Element render_info() const
     {
+      constexpr int width{46};
       const auto &user{overview->account};
       if (!user)
-        return popup(46, text("Account"), text(""),
+        return popup(width, text("Account"), text(""),
                      faint("   " + (overview->error.empty() ? "Connecting to Lichess" : overview->error)),
-                     "Enter replaces the token   Esc closes");
+                     "Backspace replaces the token");
       const auto shade{[](const int value) { return value < 0 ? loss_color() : value > 0 ? win_color() : faint_color(); }};
       Elements rows{};
+      const auto add{[&rows](const std::string &label, const std::string &value, const Color &value_color)
+                     {
+                       rows.push_back(hbox({text("   " + label + "  "), filler(),
+                                            text(value.empty() ? "-" : value) | bold | color(value_color) |
+                                              xflex_shrink,
+                                            text("   ")}));
+                     }};
       for (const auto &rating : user->ratings)
-      {
-        auto name{rating.name};
-        name.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(name.front())));
         rows.push_back(hbox({
-          text("   " + name),
+          text("   " + capitalise(rating.name)),
           filler(),
           rating.games == 0 ? faint("-") : text(std::format("{}{}", rating.value, rating.provisional ? "?" : "")) | bold,
           text(rating.progress == 0 ? std::string(6, ' ') : std::format("{:>+6}", rating.progress)) |
@@ -1915,17 +1985,51 @@ namespace
           faint(std::format("{:>7}", rating.games)),
           text("   "),
         }));
-      }
-      const auto streak{current_streak(*overview->finished)};
       rows.push_back(text(""));
-      rows.push_back(hbox({text("   Current streak"), filler(),
-                           text(streak == 0 ? "0" : std::format("{:+}", streak)) | bold | color(shade(streak)),
-                           text("   ")}));
-      return popup(46, text(user->username),
-                   hbox({text(std::format("{}W ", user->wins)) | color(win_color()),
+      const std::chrono::sys_time<std::chrono::milliseconds> created{std::chrono::milliseconds{user->created_at}};
+      add("Member since",
+          user->created_at == 0 ? "" : std::format("{:%d/%m/%Y}", std::chrono::floor<std::chrono::days>(created)),
+          text_color());
+      add("Time played", format_duration(std::chrono::seconds{user->seconds_played}), text_color());
+      add("Rated games", std::to_string(user->rated_count), text_color());
+
+      // Everything in the panel other than the ratings.
+      constexpr int other_rows{18};
+      const auto is_roomy{Terminal::Size().dimy >= other_rows + static_cast<int>(user->ratings.size())};
+      if (is_roomy) rows.push_back(text(""));
+      rows.push_back(hbox({text("   "), vbox({ftxui::separator()}) | color(faint_color()) | flex, text("   ")}));
+      if (is_roomy) rows.push_back(text(""));
+
+      const auto speeds{played_speeds()};
+      const auto speed{shown_speed()};
+      if (speeds.empty())
+        rows.push_back(faint("   No games yet"));
+      else
+      {
+        const auto position{std::ranges::find(speeds, speed) - speeds.begin() + 1};
+        rows.push_back(hbox({text("   " + capitalise(speed)) | bold | color(accent_color()), filler(),
+                             faint(speeds.size() > 1 ? std::format("{} of {}", position, speeds.size()) : ""),
+                             text("   ")}));
+        const auto found{std::ranges::find(overview->statistics, speed, &lichess::statistics::speed)};
+        const auto is_known{found != overview->statistics.end()};
+        const auto statistics{is_known ? *found : lichess::statistics{}};
+        const auto streak{statistics.current_streak};
+        add("Best win", statistics.best_win.rating == 0 ? "" : format_player(statistics.best_win), text_color());
+        add("Average opponent", statistics.average_opponent == 0 ? "" : std::to_string(statistics.average_opponent),
+            text_color());
+        add("Current streak", !is_known ? "" : streak == 0 ? "0" : std::format("{:+}", streak), shade(streak));
+        add("Longest win streak", is_known ? std::to_string(statistics.longest_win_streak) : "", text_color());
+      }
+
+      const auto result_count{user->wins + user->draws + user->losses};
+      return popup(width, text(user->username),
+                   hbox({text(result_count == 0 ? "" : std::format("{:.1f}%  ", 100.0 * user->wins / result_count)),
+                         text(std::format("{}W ", user->wins)) | color(win_color()),
                          faint(std::format("{}D ", user->draws)),
                          text(std::format("{}L", user->losses)) | color(loss_color())}),
-                   vbox(std::move(rows)), "Enter replaces the token   Esc closes");
+                   vbox(std::move(rows)),
+                   std::string{speeds.size() > 1 ? "Enter changes speed   " : ""} +
+                     "Backspace replaces the token");
     }
 
     static int list_height() { return std::clamp(Terminal::Size().dimy - 12, 4, 24); }
@@ -1963,9 +2067,9 @@ namespace
       const auto count{overview->account
                          ? std::max(static_cast<std::size_t>(overview->account->game_count), game_count())
                          : game_count()};
-      return popup(60, text("Games"), faint(std::format("{} of {}", game_count() == 0 ? 0 : selected + 1, count)),
+      return popup(67, text("Games"), faint(std::format("{} of {}", game_count() == 0 ? 0 : selected + 1, count)),
                    vbox(std::move(rows)) | ftxui::size(HEIGHT, EQUAL, static_cast<int>(height)),
-                   "Enter opens   Esc closes");
+                   hbox({faint("Enter opens   "), render_copy_hint("Backspace copies a link", is_game_link_copied)}));
     }
 
     Element render_game(const std::size_t index) const
@@ -1981,6 +2085,8 @@ namespace
                                             : std::string{"their move"}};
       auto row{hbox({
         text(std::format("   {}  ", symbol)) | color(shade),
+        // What the user played as.
+        faint(item.user_is_white ? "White  " : "Black  "),
         text(format_player(item.opponent())) | xflex_shrink,
         filler(),
         faint(std::format("  {}{:>11}   ", item.speed, detail)),
@@ -1996,7 +2102,7 @@ namespace
     {
       const auto computer{computer_games.snapshot()};
       if (computer.is_busy)
-        return popup(46, text("Computer"), text(""), faint("   Waiting for Lichess"), "Esc closes");
+        return popup(46, text("Computer"), text(""), faint("   Waiting for Lichess"), "");
       const auto row{[this](const int index, const std::string &label, const std::string &value)
                      {
                        const auto is_selected{index == practice_selected};
@@ -2016,7 +2122,7 @@ namespace
                          : practice_side == side::white ? "White"
                                                         : "Black"),
                    }, is_practice_on_lichess ? computer.error : ""),
-                   "Enter starts a game   Esc closes");
+                   "Enter starts a game");
     }
 
     Element render_review() const
@@ -2028,7 +2134,7 @@ namespace
                       { return popup(width, text("Analysis"), faint(detail), std::move(content), hint); }};
       if (is_choosing_review)
       {
-        if (const auto obstacle{review_obstacle()}; !obstacle.empty()) return show("", faint("   " + obstacle), "Esc closes");
+        if (const auto obstacle{review_obstacle()}; !obstacle.empty()) return show("", faint("   " + obstacle), "");
         const auto time{review_times.at(review_time)};
         const auto total{std::chrono::ceil<std::chrono::seconds>(time * main_line().size())};
         return show("",
@@ -2040,11 +2146,11 @@ namespace
                       faint(std::format("   Takes up to {} for {} moves",
                                         format_duration(total), main_line().size() - 1)),
                     }),
-                    "Enter starts the analysis   Esc closes");
+                    "Enter starts the analysis");
       }
       if (state.has_failed)
         return show("", text("   Stockfish cannot analyse this game") | color(loss_color()),
-                    "Enter tries again   Esc closes");
+                    "Enter tries again");
       if (!state.summary)
       {
         const auto total{state.positions ? state.positions->size() : 1};
@@ -2092,7 +2198,7 @@ namespace
                            percentage(black.phase_accuracies.at(index))));
       return show(std::format("{} moves, {}s per move", state.positions->size() - 1,
                               static_cast<double>(state.time.count()) / 1000.0), vbox(std::move(rows)),
-                  "Enter analyses again   Esc closes");
+                  "Enter analyses again");
     }
 
     Element render_token() const
@@ -2101,7 +2207,7 @@ namespace
       constexpr std::size_t visible{24};
       const auto state{tokens.snapshot()};
       if (state.is_checking)
-        return popup(width, text("Connect to Lichess"), text(""), faint("   Checking the token"), "Esc closes");
+        return popup(width, text("Connect to Lichess"), text(""), faint("   Checking the token"), "");
       std::string dots{};
       for (std::size_t index{}; index < std::min(token_text.size(), visible); ++index) dots += "•";
       return popup(width, text("Connect to Lichess"), text(""),
@@ -2115,14 +2221,14 @@ namespace
                        bgcolor(selection_color()),
                    }, form_error.empty() ? state.error : form_error),
                    std::string{token_text.empty() ? "Enter opens the page" : "Enter connects"} +
-                     (needs_token ? "   Esc continues without" : "   Esc closes"));
+                     (needs_token ? "   Esc continues without" : ""));
     }
 
     Element render_puzzle() const
     {
       const auto state{puzzles.snapshot()};
       if (is_puzzle_wanted && state.is_loading)
-        return popup(46, text("Puzzle"), text(""), faint("   Waiting for Lichess"), "Esc closes");
+        return popup(46, text("Puzzle"), text(""), faint("   Waiting for Lichess"), "");
       const auto row{[this](const int index, const std::string &label, const std::string &value)
                      {
                        const auto is_selected{index == puzzle_selected};
@@ -2136,7 +2242,7 @@ namespace
                      row(difficulty_row, "Difficulty", puzzle_difficulties().at(difficulty_index).name),
                      row(puzzle_mode_row, "Mode", wants_rated_puzzles ? "Rated" : "Casual"),
                    }, state.error),
-                   "Enter starts a puzzle   Esc closes");
+                   "Enter starts a puzzle");
     }
 
     Element render_form_row(const int index, const std::string &label, Element value) const
@@ -2155,28 +2261,29 @@ namespace
       const auto invite{invites.snapshot()};
       if (is_seeking)
         return show(time_text + (is_rated ? " rated" : " casual"), notice("Finding an opponent"), "Esc stops looking");
-      if (invite.is_busy) return show("", faint("   Waiting for Lichess"), "Esc closes");
+      if (invite.is_busy) return show("", faint("   Waiting for Lichess"), "");
       if (!invite.url.empty())
-        return show("",
-                    vbox({
-                      text("   " + invite.url) | bold,
-                      text(""),
-                      render_qr_code(invite.url),
-                      text(""),
-                      notice(is_link_copied ? "Copied, now send it to your friend or let them scan it."
-                                            : "Send this to your friend or let them scan it."),
-                      faint("   It starts when they open it, even with this closed."),
-                    }),
-                    "Enter copies again   Backspace withdraws   Esc closes");
+        return popup(width, text("Live"), text(""),
+                     vbox({
+                       text("   " + invite.url) | bold,
+                       text(""),
+                       render_qr_code(invite.url),
+                       text(""),
+                       notice(is_link_copied ? "Copied, now send it to your friend or let them scan it."
+                                             : "Send this to your friend or let them scan it."),
+                       faint("   It starts when they open it, even with this closed."),
+                     }),
+                     hbox({render_copy_hint("Enter copies again", is_link_copied_again),
+                           faint("   Backspace withdraws")}));
       if (!invite.challenged.empty())
         return show(time_text + (is_rated ? " rated" : " casual"),
                     vbox({
                       notice("Waiting for " + invite.challenged + " to accept"),
                       faint("   It starts when they do, even with this closed."),
                     }),
-                    "Backspace withdraws   Esc closes");
+                    "Backspace withdraws");
       if (!invite.id.empty())
-        return show("", notice("Joined, waiting for the game to start"), "Backspace stops waiting   Esc closes");
+        return show("", notice("Joined, waiting for the game to start"), "Backspace stops waiting");
 
       const auto is_mode{form_selected == mode_row};
       const auto is_joining{form_selected == join_row};
@@ -2193,8 +2300,8 @@ namespace
         render_form_row(find_row, "Find a random opponent", text("")),
         render_form_row(invite_row, "Create an invite link and QR code", faint("single use")),
         render_form_row(reusable_row, "Copy a reusable link",
-                        is_reusable_copied ? text("Copied") | color(accent_color())
-                                           : faint("anyone can challenge you")),
+                        is_reusable_copied ? text("copied") | color(accent_color())
+                                           : faint("they challenge you")),
         render_form_row(join_row, "Use an existing link",
                         link_text.empty() && !is_joining ? faint("paste it here")
                                                          : text(link + (is_joining ? "_" : "")) | bold),
@@ -2211,8 +2318,7 @@ namespace
                               : is_joining                  ? "Enter joins the game"
                               : is_naming                   ? "Enter sends the challenge"
                               : form_selected == invite_row || form_selected == reusable_row ? "Enter copies a link"
-                                                            : "Enter finds a match"} +
-                    "   Esc closes");
+                                                            : "Enter finds a match"});
     }
 
     static Element render_qr_code(const std::string &content)
@@ -2266,6 +2372,10 @@ namespace
     clock::time_point refreshed_at{clock::now()};
     std::size_t selected{};
     std::string selected_id{};
+    // What the account panel shows the statistics of, or empty if that was not changed yet.
+    std::string chosen_speed{};
+    // Whether copying a link to the selected game worked, which is only there until the next key press.
+    std::optional<bool> is_game_link_copied{};
 
     int form_selected{};
     std::string time_text{"10+5"};
@@ -2281,6 +2391,8 @@ namespace
     std::string form_error{};
     std::string copied_link{};
     bool is_link_copied{};
+    // Whether copying it once more worked, which is only there until the next key press.
+    std::optional<bool> is_link_copied_again{};
 
     std::size_t practice_elo{2};
     side practice_side{side::random};

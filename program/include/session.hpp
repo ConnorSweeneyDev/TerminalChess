@@ -23,6 +23,8 @@ namespace session
   struct overview
   {
     std::optional<lichess::account> account{};
+    // One for each speed that has been played, which are fetched after everything else.
+    std::vector<lichess::statistics> statistics{};
     std::vector<lichess::game> ongoing{};
     // From newest to oldest, growing as more are asked for.
     std::shared_ptr<const std::vector<lichess::game>> finished{std::make_shared<std::vector<lichess::game>>()};
@@ -58,6 +60,7 @@ namespace session
     void work();
     void synchronize();
     void load_page(overview &next, const bool is_newest) const;
+    void load_statistics(overview &next) const;
     void publish(const overview &next);
 
     const lichess::client &client;

@@ -18,6 +18,9 @@ namespace lichess
     int games{};
     int progress{};
     bool provisional{};
+
+    // Puzzles have a rating as well, but no games.
+    bool is_played() const { return name != "puzzle" && games > 0; }
   };
 
   struct account
@@ -28,12 +31,30 @@ namespace lichess
     int draws{};
     int losses{};
     int game_count{};
+    int rated_count{};
+    // Milliseconds since the Unix epoch.
+    std::int64_t created_at{};
+    std::int64_t seconds_played{};
   };
 
   struct player
   {
     std::string name{};
     int rating{};
+  };
+
+  // What Lichess knows about the games of the user at one speed.
+  struct statistics
+  {
+    // The same as that of the rating.
+    std::string speed{};
+    // The opponent with the highest rating that was beaten in a rated game, who has no rating if there is none.
+    player best_win{};
+    // Zero if there is none.
+    int average_opponent{};
+    // How many games in a row were won (positive) or lost (negative) most recently.
+    int current_streak{};
+    int longest_win_streak{};
   };
 
   enum class outcome { ongoing, win, draw, loss };
@@ -158,6 +179,8 @@ namespace lichess
     void set_token(const std::string &access_token);
 
     account fetch_account(const std::atomic<bool> &cancelled) const;
+    // Makes a request for each speed that the account has games in.
+    std::vector<statistics> fetch_statistics(const account &user, const std::atomic<bool> &cancelled) const;
     std::vector<game> fetch_ongoing(const std::string &username, const std::atomic<bool> &cancelled) const;
     // Fetches the most recent games that started no later than a time in milliseconds, or than now if it is zero.
     std::vector<game> fetch_finished(const std::string &username, const int count, const std::int64_t until,

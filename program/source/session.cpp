@@ -180,6 +180,11 @@ namespace session
         wants_more = false;
       }
       if (is_more) publish(next);
+      if (is_everything || has_ended)
+      {
+        load_statistics(next);
+        publish(next);
+      }
     }
     catch (...)
     {
@@ -220,6 +225,26 @@ namespace session
       games->insert(games->end(), known.begin(), known.end());
     }
     next.finished = std::move(games);
+  }
+
+  void synchronizer::load_statistics(overview &next) const
+  {
+    try
+    {
+      next.statistics = client.fetch_statistics(*next.account, stopping);
+    }
+    catch (const lichess::rate_limited &)
+    {
+      throw;
+    }
+    catch (const lichess::token_rejected &)
+    {
+      throw;
+    }
+    catch (const std::exception &)
+    {
+      // Nothing else depends on these, so the previous ones are good enough until the next refresh.
+    }
   }
 
   void synchronizer::publish(const overview &next)

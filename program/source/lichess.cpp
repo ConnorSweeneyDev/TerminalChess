@@ -130,7 +130,38 @@ namespace lichess
     result.draws = get_integer(count, "draw");
     result.losses = get_integer(count, "loss");
     result.game_count = get_integer(count, "all");
+    result.rated_count = get_integer(count, "rated");
+    result.created_at = get_long(data, "createdAt");
+    result.seconds_played = get_long(get_object(data, "playTime"), "total");
     return result;
+  }
+
+  std::vector<statistics> client::fetch_statistics(const account &user, const std::atomic<bool> &cancelled) const
+  {
+    std::vector<statistics> results{};
+    for (const auto &rating : user.ratings)
+    {
+      if (!rating.is_played()) continue;
+      const auto data{
+        json::parse(send("/api/user/" + user.username + "/perf/" + rating.name, "application/json", cancelled))};
+      const auto stat{get_object(data, "stat")};
+      statistics result{};
+      result.speed = rating.name;
+      const auto wins{get_object(stat, "bestWins")};
+      if (const auto items{wins.find("results")}; items != wins.end() && items->is_array())
+        for (const auto &item : *items)
+          if (const auto value{get_integer(item, "opRating")}; value > result.best_win.rating)
+            result.best_win = {get_string(get_object(item, "opId"), "name", "Anonymous"), value};
+      result.average_opponent = get_integer(get_object(stat, "count"), "opAvg");
+      const auto streaks{get_object(stat, "resultStreak")};
+      const auto win_streak{get_object(streaks, "win")};
+      const auto won{get_integer(get_object(win_streak, "cur"), "v")};
+      const auto lost{get_integer(get_object(get_object(streaks, "loss"), "cur"), "v")};
+      result.current_streak = won > 0 ? won : -lost;
+      result.longest_win_streak = get_integer(get_object(win_streak, "max"), "v");
+      results.push_back(std::move(result));
+    }
+    return results;
   }
 
   std::vector<game> client::fetch_ongoing(const std::string &username, const std::atomic<bool> &cancelled) const

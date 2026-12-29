@@ -114,6 +114,17 @@ namespace lichess
     std::optional<game_state> state{};
     // Seconds until victory can be claimed from an absent opponent, or -1 if they have returned.
     std::optional<int> claim_seconds{};
+    // Whether something was written in the chat of the players.
+    bool has_chat{};
+  };
+
+  struct chat_line
+  {
+    // The username in lower case, which is "lichess" for messages that nobody wrote.
+    std::string user{};
+    std::string text{};
+
+    bool operator==(const chat_line &) const = default;
   };
 
   struct seek
@@ -239,6 +250,12 @@ namespace lichess
                         const std::atomic<bool> &cancelled) const;
     puzzle_result submit_puzzle(const std::string &theme, const std::string &id, const bool is_solved,
                                 const bool is_rated, const std::atomic<bool> &cancelled) const;
+
+    // Fetches what the players of a game have written to each other, from oldest to newest. Lichess leaves out whatever
+    // comes from players without an account.
+    std::vector<chat_line> fetch_chat(const std::string &id, const std::atomic<bool> &cancelled) const;
+    // Lichess also reports success for messages that it drops, such as those that look like spam.
+    void send_chat(const std::string &id, const std::string &text, const std::atomic<bool> &cancelled) const;
 
     // Performs an action such as "move/e2e4" or "resign" in a game.
     void act(const std::string &id, const std::string &action, const std::atomic<bool> &cancelled) const;

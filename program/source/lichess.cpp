@@ -1,8 +1,10 @@
 #include "lichess.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -103,6 +105,17 @@ namespace
     result += "&variant=fromPosition&fen=";
     // Nothing else in a FEN has a meaning in forms.
     for (const auto character : options.fen) result += character == ' ' ? std::string{"%20"} : std::string{character};
+    return result;
+  }
+
+  std::string encode(const std::string &text)
+  {
+    std::string result{};
+    for (const auto character : text)
+    {
+      const auto byte{static_cast<unsigned char>(character)};
+      result += byte < 0x80 && std::isalnum(byte) != 0 ? std::string{character} : std::format("%{:02X}", byte);
+    }
     return result;
   }
 
@@ -302,6 +315,8 @@ namespace lichess
              update.state = parse_state(event);
            else if (type == "opponentGone")
              update.claim_seconds = get_boolean(event, "gone") ? get_integer(event, "claimWinInSeconds") : -1;
+           else if (type == "chatLine" && get_string(event, "room") == "player")
+             update.has_chat = true;
            else
              return;
            on_update(update);
@@ -388,6 +403,22 @@ namespace lichess
       result.change = get_integer(rounds->front(), "ratingDiff");
     return result;
   }
+
+  std::vector<chat_line> client::fetch_chat(const std::string &id, const std::atomic<bool> &cancelled) const
+  {
+    std::vector<chat_line> results{};
+    for (const auto &item : json::parse(send("/api/board/game/" + id + "/chat", "application/json", cancelled)))
+    {
+      chat_line line{get_string(item, "user"), get_string(item, "text")};
+      // Nobody else should be able to control the terminal.
+      std::erase_if(line.text, [](const unsigned char character) { return character < 0x20 || character == 0x7F; });
+      results.push_back(std::move(line));
+    }
+    return results;
+  }
+
+  void client::send_chat(const std::string &id, const std::string &text, const std::atomic<bool> &cancelled) const
+  { send("/api/board/game/" + id + "/chat", "application/json", cancelled, "room=player&text=" + encode(text)); }
 
   void client::act(const std::string &id, const std::string &action, const std::atomic<bool> &cancelled) const
   { send("/api/board/game/" + id + "/" + action, "application/json", cancelled, ""); }

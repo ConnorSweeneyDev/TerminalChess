@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -322,6 +323,8 @@ namespace session
       std::chrono::steady_clock::time_point received_at{};
       // When victory can be claimed because the opponent has left.
       std::optional<std::chrono::steady_clock::time_point> claim_at{};
+      // How many messages have arrived since it was opened.
+      int chat_count{};
       std::string error{};
     };
 
@@ -346,6 +349,64 @@ namespace session
     mutable std::mutex mutex{};
     std::condition_variable wake{};
     std::optional<std::string> wanted{};
+    std::string user{};
+    status state{};
+    std::thread worker{};
+  };
+
+  // Follows the chat of a single game, whether or not it is still being played.
+  class talker
+  {
+  public:
+    struct status
+    {
+      std::string id{};
+      std::vector<lichess::chat_line> lines{};
+      bool is_loaded{};
+      // Messages from here that have not appeared in the chat yet.
+      std::deque<std::string> outgoing{};
+      // Why the last message was not sent, and why the chat could not be fetched.
+      std::string send_error{};
+      std::string fetch_error{};
+    };
+
+    talker(const lichess::client &lichess_client, std::function<void()> on_change_callback);
+    ~talker();
+    talker(const talker &) = delete;
+    talker &operator=(const talker &) = delete;
+    talker(talker &&) = delete;
+    talker &operator=(talker &&) = delete;
+
+    // Does nothing if the game is already open. An empty ID closes the chat. New messages have to be looked for more often
+    // if nothing reports them.
+    void open(const std::string &id, const std::string &username, const bool is_reported);
+    // Fetches the chat without waiting for the next time that would happen anyway.
+    void check();
+    void send(const std::string &text);
+    status snapshot() const;
+
+  private:
+    // A message that Lichess has received, but that might have been dropped.
+    struct unconfirmed
+    {
+      std::string id{};
+      std::ptrdiff_t previous_count{};
+      int attempts{};
+    };
+    void work();
+    // How many of the lines are from the user.
+    std::ptrdiff_t count_own(const std::vector<lichess::chat_line> &lines) const;
+    // Has to be called with the mutex held.
+    void confirm(std::optional<unconfirmed> &sent);
+
+    const lichess::client &client;
+    std::function<void()> on_change{};
+    std::atomic<bool> stopping{};
+    mutable std::mutex mutex{};
+    std::condition_variable wake{};
+    bool is_wanted{};
+    bool has_reports{};
+    std::chrono::steady_clock::time_point active_at{};
     std::string user{};
     status state{};
     std::thread worker{};

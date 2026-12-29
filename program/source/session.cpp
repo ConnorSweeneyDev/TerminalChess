@@ -1,6 +1,7 @@
 #include "session.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,15 @@ namespace
   constexpr std::chrono::seconds rate_limit_interval{60};
   constexpr std::chrono::seconds pairing_time{15};
   constexpr std::chrono::seconds withdrawal_time{3};
+  // How often to look for messages, depending on whether there could be any soon that nothing else reports.
+  constexpr std::chrono::seconds active_chat_interval{3};
+  constexpr std::chrono::seconds idle_chat_interval{30};
+  constexpr std::chrono::minutes chat_active_time{5};
+  // Messages take a moment to appear after they are sent.
+  constexpr std::chrono::milliseconds confirmation_interval{700};
+  constexpr int confirmation_attempts{6};
+  // Lichess forgets the oldest messages beyond this many.
+  constexpr std::size_t longest_chat{150};
 
   bool contains(const std::vector<lichess::game> &games, const std::string &id)
   { return std::ranges::find(games, id, &lichess::game::id) != games.end(); }
@@ -949,6 +959,7 @@ namespace session
         state.state = *update.state;
         state.received_at = now;
       }
+      if (update.has_chat) ++state.chat_count;
       if (update.claim_seconds)
       {
         state.claim_at.reset();
@@ -956,6 +967,156 @@ namespace session
       }
     }
     on_change();
+  }
+
+  talker::talker(const lichess::client &lichess_client, std::function<void()> on_change_callback)
+    : client{lichess_client}, on_change{std::move(on_change_callback)}
+  {
+    worker = std::thread{[this] { work(); }};
+  }
+
+  talker::~talker()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      stopping = true;
+    }
+    wake.notify_one();
+    worker.join();
+  }
+
+  void talker::open(const std::string &id, const std::string &username, const bool is_reported)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.id == id && has_reports == is_reported) return;
+      if (state.id != id)
+      {
+        state = {};
+        state.id = id;
+        user = username;
+        std::ranges::transform(user, user.begin(), [](const unsigned char character)
+                               { return static_cast<char>(std::tolower(character)); });
+      }
+      has_reports = is_reported;
+      active_at = std::chrono::steady_clock::now();
+      is_wanted = true;
+    }
+    wake.notify_one();
+  }
+
+  void talker::check()
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      is_wanted = true;
+    }
+    wake.notify_one();
+  }
+
+  void talker::send(const std::string &text)
+  {
+    {
+      const std::scoped_lock lock{mutex};
+      if (state.id.empty()) return;
+      state.outgoing.push_back(text);
+      state.send_error.clear();
+      active_at = std::chrono::steady_clock::now();
+    }
+    wake.notify_one();
+  }
+
+  talker::status talker::snapshot() const
+  {
+    const std::scoped_lock lock{mutex};
+    return state;
+  }
+
+  std::ptrdiff_t talker::count_own(const std::vector<lichess::chat_line> &lines) const
+  { return std::ranges::count(lines, user, &lichess::chat_line::user); }
+
+  void talker::confirm(std::optional<unconfirmed> &sent)
+  {
+    const auto has_appeared{count_own(state.lines) > sent->previous_count || state.lines.size() >= longest_chat};
+    if (!has_appeared && ++sent->attempts < confirmation_attempts) return;
+    if (!has_appeared) state.send_error = "Lichess did not accept the message";
+    state.outgoing.pop_front();
+    sent.reset();
+  }
+
+  void talker::work()
+  {
+    std::optional<unconfirmed> sent{};
+    std::chrono::milliseconds delay{};
+    while (true)
+    {
+      std::string id{};
+      std::optional<std::string> text{};
+      {
+        std::unique_lock lock{mutex};
+        // One at a time and only once the previous messages are known, as nothing else tells which of them are new.
+        const auto can_send{[&] { return !sent && state.is_loaded && !state.outgoing.empty(); }};
+        const auto is_due{[&] { return stopping || is_wanted || can_send(); }};
+        if (state.id.empty())
+          wake.wait(lock, is_due);
+        else
+          wake.wait_for(lock, delay, is_due);
+        if (stopping) return;
+        is_wanted = false;
+        id = state.id;
+        if (sent && sent->id != id) sent.reset();
+        if (id.empty()) continue;
+        if (can_send()) text = state.outgoing.front();
+      }
+      std::string error{};
+      auto is_rate_limited{false};
+      std::vector<lichess::chat_line> lines{};
+      try
+      {
+        if (text)
+          client.send_chat(id, *text, stopping);
+        else
+          lines = client.fetch_chat(id, stopping);
+      }
+      catch (const lichess::rate_limited &exception)
+      {
+        error = exception.what();
+        is_rate_limited = true;
+      }
+      catch (const std::exception &exception)
+      {
+        error = exception.what();
+      }
+      {
+        const std::scoped_lock lock{mutex};
+        // Another chat has been opened in the meantime.
+        if (state.id != id) continue;
+        if (text && error.empty())
+          sent = unconfirmed{id, count_own(state.lines), 0};
+        else if (text)
+        {
+          state.send_error = error;
+          state.outgoing.pop_front();
+        }
+        else
+        {
+          state.fetch_error = error;
+          if (error.empty())
+          {
+            if (lines != state.lines) active_at = std::chrono::steady_clock::now();
+            state.lines = std::move(lines);
+            state.is_loaded = true;
+            if (sent) confirm(sent);
+          }
+        }
+        const auto is_active{!has_reports && std::chrono::steady_clock::now() - active_at < chat_active_time};
+        delay = is_rate_limited          ? std::chrono::milliseconds{rate_limit_interval}
+                : sent && error.empty() ? confirmation_interval
+                : is_active             ? std::chrono::milliseconds{active_chat_interval}
+                                        : std::chrono::milliseconds{idle_chat_interval};
+      }
+      on_change();
+    }
   }
 
   action_sender::action_sender(const lichess::client &lichess_client, std::function<void()> on_change_callback)

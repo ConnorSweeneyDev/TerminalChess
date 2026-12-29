@@ -24,20 +24,20 @@ a pawn and `B` a bishop. Left, Right, Home and End step through the moves.
 | Ctrl+L | Find an opponent, challenge a user, invite someone with a link, or answer a challenge |
 | Ctrl+P | Solve puzzles |
 | Ctrl+C | Play against the computer |
+| Ctrl+A | Analyse all moves that have been played so far |
+| Ctrl+E | Toggle the live engine, which shows the best lines on the current board |
 | Ctrl+B | Go back to an empty analysis board; a game being played goes on, and can be opened again with Ctrl+G |
 | Ctrl+F | Flip the board |
-| Ctrl+E | Toggle the live engine, which shows the best lines on the current board |
-| Ctrl+A | Analyse all moves that have been played so far |
-| Ctrl+R twice | Resign, or abort before both sides have moved |
-| Ctrl+R | Ask for or accept a rematch, when there is a finished game on the board |
-| Ctrl+D | Offer or accept a draw |
+| Ctrl+D | Offer or accept a draw during a live game |
+| Ctrl+R | Resign during a game, abort before both sides have moved, or ask for or accept a rematch when a game is over |
+| Ctrl+T | Talk to the opponent of the game on the board, also after it has finished |
 | Ctrl+Q | Quit |
 
 The bottom of the screen lists the keys that can be used at the moment, all of which also work while a panel is open.
 Panels close with Esc or the key that opened them. When an opponent has left for long enough, Enter claims the win.
 
 There is a `*` after Games when there are ongoing games other than the one on the board, and after Live when there are
-challenges to answer.
+challenges to answer. After Talk it means that there are messages to read, and new ones also appear below the board.
 
 The analysis of a game spends between 0.25 and 300 seconds on each move, where longer is more accurate. It shows the
 accuracy, average centipawn loss and bad moves of both players, and marks inaccuracies (`?!`), mistakes (`?`) and
@@ -59,6 +59,9 @@ first attempt counts. Ctrl+R twice gives up and shows the solution, and Enter co
 The computer is either that of Lichess, with a level from 1 to 8, or the built-in Stockfish, with an Elo from 1320 to
 3190 or at full strength. Games against the former have no clock, are saved to the account and can be opened again with
 Ctrl+G. Those against the latter are not saved, so showing something else on the board ends them.
+
+Lichess does not show apps what anonymous players write, so they can only be written to. Games against the computer and
+those that are too fast for apps have no chat here.
 
 Quitting does not resign a game. It withdraws a challenge to a user, but an invite link keeps working, so a game can
 start while the app is closed. To prevent that, withdraw the link with Backspace in the Ctrl+L panel first.

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <format>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,7 @@
 #include <ftxui/component/screen_interactive.hpp>
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/screen/color.hpp>
+#include <ftxui/screen/string.hpp>
 #include <ftxui/screen/terminal.hpp>
 
 #include "access_token.hpp"
@@ -65,6 +67,9 @@ namespace
   constexpr std::chrono::seconds refresh_interval{60};
   // Replies in puzzles are known in advance, but would be hard to follow if they were instant.
   constexpr std::chrono::milliseconds reply_delay{400};
+  // How long a new message is shown for outside of the chat.
+  constexpr std::chrono::seconds talk_notice_time{8};
+  constexpr std::size_t longest_message{140};
   // How long the analysis of a game can spend on each move, in steps of 10 seconds from there on.
   constexpr auto review_times{[]
                               {
@@ -298,19 +303,24 @@ namespace
     return result;
   }
 
+  std::string lower(std::string name)
+  {
+    std::ranges::transform(name, name.begin(), [](const unsigned char character)
+                           { return static_cast<char>(std::tolower(character)); });
+    return name;
+  }
+
   // The permanent link of Lichess with which anyone can challenge a user to a game.
   std::string make_reusable_link(const std::string &username, const lichess::seek &options)
   {
-    std::string id{username};
-    std::ranges::transform(id, id.begin(), [](const unsigned char character)
-                           { return static_cast<char>(std::tolower(character)); });
     return std::format("https://lichess.org/?user={}&variant=standard&gameMode={}&minutesPerSide={}&increment={}#friend",
-                       id, options.is_rated ? "rated" : "casual", options.limit.value_or(0) / 60, options.increment);
+                       lower(username), options.is_rated ? "rated" : "casual", options.limit.value_or(0) / 60, options.increment);
   }
 
   // Lichess only lets apps play games that it calls blitz or slower.
+  bool is_slow_enough(const std::string &speed) { return speed != "ultraBullet" && speed != "bullet"; }
   bool is_playable(const std::string &variant, const std::string &speed)
-  { return is_supported_variant(variant) && speed != "ultraBullet" && speed != "bullet"; }
+  { return is_supported_variant(variant) && is_slow_enough(speed); }
   bool is_playable(const lichess::challenge &challenge) { return is_playable(challenge.variant, challenge.speed); }
 
   std::string describe_time(const std::optional<int> &limit, const int increment)
@@ -350,6 +360,52 @@ namespace
       result = next;
     }
     return result;
+  }
+
+  // How long Lichess considers a message to be, which counts in units of UTF-16.
+  std::size_t message_size(const std::string &text)
+  {
+    std::size_t result{};
+    for (const auto character : text)
+    {
+      const auto byte{static_cast<unsigned char>(character)};
+      if ((byte & 0xC0) != 0x80) result += byte >= 0xF0 ? 2 : 1;
+    }
+    return result;
+  }
+
+  // Breaks text into rows between its words, or within those that are longer than a row.
+  std::vector<std::string> wrap(const std::string &content, const int width)
+  {
+    std::vector<std::string> rows{""};
+    int used{};
+    std::string word{};
+    int word_width{};
+    const auto finish_word{[&]
+                           {
+                             if (used > 0 && used + word_width > width)
+                             {
+                               // The space in front of the word is not needed at the end of a row.
+                               rows.emplace_back();
+                               used = 0;
+                             }
+                             rows.back() += word;
+                             used += word_width;
+                             word.clear();
+                             word_width = 0;
+                           }};
+    for (const auto &glyph : Utf8ToGlyphs(content))
+    {
+      // Wide characters are followed by an empty cell.
+      if (glyph.empty()) continue;
+      const auto glyph_width{string_width(glyph)};
+      if (word_width + glyph_width > width) finish_word();
+      word += glyph;
+      word_width += glyph_width;
+      if (glyph == " ") finish_word();
+    }
+    finish_word();
+    return rows;
   }
 
   // Index of the square that a UCI move starts or ends on.
@@ -447,7 +503,7 @@ namespace
                }},
         engine{redraw}, practice{redraw}, game_reviewer{redraw}, tokens{redraw}, account{client, redraw}, events{client, redraw}, seeks{client, redraw}, invites{client, redraw},
         computer_games{client, redraw}, puzzles{client, redraw},
-        live{client, redraw}, actions{client, redraw}, ticks{redraw}
+        live{client, redraw}, talks{client, redraw}, actions{client, redraw}, ticks{redraw}
     {
       update_position();
       needs_token = token.empty();
@@ -467,7 +523,7 @@ namespace
 
   private:
     enum class source { analysis, finished, live, practice, puzzle };
-    enum class panel { none, info, games, live, practice, puzzle, token, review };
+    enum class panel { none, info, games, live, practice, puzzle, token, review, talk };
     enum puzzle_row { theme_row, difficulty_row, puzzle_mode_row, puzzle_row_count };
     enum class side { random, white, black };
     enum practice_row { opponent_row, strength_row, side_row, practice_row_count };
@@ -864,7 +920,7 @@ namespace
 
     // Clocks have to be redrawn while they are running.
     void update_ticks()
-    { ticks.enable(reply_at || (is_live_running() && live_status.details->speed != "correspondence")); }
+    { ticks.enable(reply_at || talk_notice_until || (is_live_running() && live_status.details->speed != "correspondence")); }
 
     void receive_live(const bool is_forced)
     {
@@ -905,6 +961,74 @@ namespace
       moves.seal();
       update_engine();
     }
+
+    // ---- Chat ----
+
+    // Whether the game on the board has a chat that Lichess lets apps use.
+    bool can_talk() const
+    {
+      // Until a game is connected, it is not known who the opponent is.
+      const auto is_known{shown == source::finished ||
+                          (shown == source::live && live_status.id == game.id && live_status.details)};
+      return is_known && !needs_token && overview->account && !game.id.empty() && game.opponent().level == 0 &&
+             is_slow_enough(game.speed);
+    }
+
+    bool is_from_opponent(const lichess::chat_line &line) const
+    { return line.user != "lichess" && line.user != lower(overview->account->username); }
+
+    // Has to be called whenever there could be something else on the board, or something new in its chat.
+    void update_talk()
+    {
+      const auto is_possible{can_talk()};
+      if (!is_possible && opened == panel::talk) close();
+      const auto id{is_possible ? game.id : std::string{}};
+      if (id != talk_id)
+      {
+        talk_id = id;
+        talk_text.clear();
+        talk_notice.clear();
+        talk_notice_until.reset();
+        has_unread = false;
+        known_chat_count = 0;
+      }
+      talks.open(id, is_possible ? overview->account->username : "", shown == source::live);
+      if (!is_possible) return;
+      if (live_status.id == id && std::exchange(known_chat_count, live_status.chat_count) != live_status.chat_count)
+        talks.check();
+      if (talk_notice_until && clock::now() >= *talk_notice_until) talk_notice_until.reset();
+
+      const auto state{talks.snapshot()};
+      if (state.id != id || !state.is_loaded) return;
+      const auto count{state.lines.size()};
+      // Whatever was written before an old game is opened is not news.
+      auto &progress{talk_progress.try_emplace(id, shown == source::finished ? count : 0, 0).first->second};
+      if (opened == panel::talk)
+      {
+        progress.read = count;
+        talk_notice_until.reset();
+      }
+      progress.read = std::min(progress.read, count);
+      has_unread = std::any_of(state.lines.begin() + static_cast<std::ptrdiff_t>(progress.read), state.lines.end(),
+                               [this](const auto &line) { return is_from_opponent(line); });
+      for (auto index{std::max(progress.read, progress.announced)}; index < count; ++index)
+        if (const auto &line{state.lines.at(index)}; is_from_opponent(line))
+        {
+          talk_notice = speaker_name(line) + ": " + line.text;
+          talk_notice_until = clock::now() + talk_notice_time;
+        }
+      progress.announced = count;
+    }
+
+    // The chat only has usernames in lower case.
+    std::string speaker_name(const lichess::chat_line &line) const
+    {
+      for (const auto &player : {game.white, game.black})
+        if (lower(player.name) == line.user) return player.name;
+      return line.user;
+    }
+
+    static int talk_height() { return std::clamp(Terminal::Size().dimy - 16, 3, 14); }
 
     // ---- Actions ----
 
@@ -1093,7 +1217,6 @@ namespace
         options.is_rated = false;
         copied_link.clear();
         invites.create(options);
-        open(panel::live);
       }
       else
       {
@@ -1266,6 +1389,7 @@ namespace
       token_text.clear();
       form_selected = find_row;
       link_text.clear();
+      talk_scroll = 0;
       is_time_untouched = true;
       is_reusable_copied = false;
       is_game_link_copied.reset();
@@ -1346,6 +1470,14 @@ namespace
 
     bool handle(const Event &event)
     {
+      const auto is_handled{handle_event(event)};
+      update_talk();
+      update_ticks();
+      return is_handled;
+    }
+
+    bool handle_event(const Event &event)
+    {
       if (event == Event::Custom)
       {
         is_redrawing = false;
@@ -1365,9 +1497,11 @@ namespace
       // Terminals cannot tell Ctrl+I and Tab apart.
       for (const auto &[key, target] : {std::pair{Event::Tab, panel::info}, std::pair{Event::CtrlG, panel::games},
                                         std::pair{Event::CtrlL, panel::live}, std::pair{Event::CtrlC, panel::practice},
-                                        std::pair{Event::CtrlP, panel::puzzle}, std::pair{Event::CtrlA, panel::review}})
+                                        std::pair{Event::CtrlP, panel::puzzle}, std::pair{Event::CtrlA, panel::review},
+                                        std::pair{Event::CtrlT, panel::talk}})
         if (event == key)
         {
+          if (target == panel::talk && !can_talk()) return true;
           // Only the computer and the analysis can be used without an account.
           const auto needs_account{target != panel::practice && target != panel::review};
           const auto next{needs_token && needs_account ? panel::token : target};
@@ -1394,6 +1528,7 @@ namespace
         case panel::puzzle: return handle_puzzle(event);
         case panel::token: return handle_token(event);
         case panel::review: return handle_review(event);
+        case panel::talk: return handle_talk(event);
         default: return handle_board(event);
       }
     }
@@ -1622,6 +1757,33 @@ namespace
       return true;
     }
 
+    bool handle_talk(const Event &event)
+    {
+      if (event == Event::Return)
+      {
+        // Lichess ignores messages without any text.
+        if (talk_text.find_first_not_of(' ') == std::string::npos) return true;
+        talks.send(std::exchange(talk_text, {}));
+        talk_scroll = 0;
+      }
+      else if (event == Event::Backspace)
+      {
+        // Characters can consist of several bytes, of which all but the first look like this.
+        while (!talk_text.empty() && (static_cast<unsigned char>(talk_text.back()) & 0xC0) == 0x80) talk_text.pop_back();
+        if (!talk_text.empty()) talk_text.pop_back();
+      }
+      else if (event == Event::ArrowUp || event == Event::PageUp)
+      {
+        const auto hidden{static_cast<int>(talk_rows().size()) - talk_height()};
+        talk_scroll = std::clamp(talk_scroll + (event == Event::PageUp ? talk_height() : 1), 0, std::max(hidden, 0));
+      }
+      else if (event == Event::ArrowDown || event == Event::PageDown)
+        talk_scroll = std::max(talk_scroll - (event == Event::PageDown ? talk_height() : 1), 0);
+      else if (event.is_character() && message_size(talk_text + event.character()) <= longest_message)
+        talk_text += event.character();
+      return true;
+    }
+
     bool handle_token(const Event &event)
     {
       if (tokens.snapshot().is_checking) return true;
@@ -1805,11 +1967,12 @@ namespace
       std::vector<std::pair<std::string, bool>> controls{
         {"Info", false},     {"Games", has_other_games}, {"Live", !challenges.empty()},
         {"Puzzle", false},   {"Computer", false},        {"Analyse", false},
-        {"Board", false},    {"Flip", false},            {"Engine", false},
+        {"Engine", false},   {"Board", false},           {"Flip", false},
       };
-      if (can_resign()) controls.emplace_back("Resign", false);
       if (can_draw()) controls.emplace_back("Draw", false);
+      if (can_resign()) controls.emplace_back("Resign", false);
       if (can_rematch()) controls.emplace_back("Rematch", false);
+      if (can_talk()) controls.emplace_back("Talk", has_unread);
       controls.emplace_back("Quit", false);
       const auto measure{[&controls]
                          {
@@ -1900,6 +2063,7 @@ namespace
             "Your opponent left, you can claim the win in {}s",
             std::chrono::duration_cast<std::chrono::seconds>(*live_status.claim_at - clock::now()).count() + 1));
       }
+      if (talk_notice_until) return notice(talk_notice);
       if (shown == source::practice && !is_user_turn()) return faint(" Stockfish is thinking");
       if (const auto *const offer{can_rematch() ? find_rematch_offer() : nullptr})
         return notice(offer->challenger.name + " wants a rematch, ^Rematch accepts");
@@ -1911,6 +2075,10 @@ namespace
       if (invite.is_busy || computer_games.snapshot().is_busy) return faint(" Waiting for Lichess");
       if (!invite.challenged.empty())
         return faint(" Waiting for " + invite.challenged + " to accept, ^Live shows the challenge");
+      // Only invites for a rematch come with a side, and those are created without showing the link.
+      if (!invite.url.empty() && !invite.options.color.empty())
+        return faint(std::string{is_link_copied ? " Link copied - send it" : " There is a link to send"} +
+                     " to your opponent, ^Live shows the invite");
       if (invite.is_waiting()) return faint(" Waiting for your friend, ^Live shows the invite");
       if (needs_token) return faint(" Not connected, ^Info connects to Lichess");
       if (!overview->error.empty()) return failure(overview->error);
@@ -2105,6 +2273,7 @@ namespace
         case panel::puzzle: return render_puzzle();
         case panel::token: return render_token();
         case panel::review: return render_review();
+        case panel::talk: return render_talk();
         default: return render_live();
       }
     }
@@ -2413,6 +2582,68 @@ namespace
                   "Enter analyses again");
     }
 
+    static constexpr int talk_width{60};
+
+    // Everything in the chat, followed by what has yet to appear in it.
+    Elements talk_rows() const
+    {
+      constexpr int indentation{2};
+      const auto state{talks.snapshot()};
+      Elements rows{};
+      const auto add{[&rows](const std::string &name, const Color &name_color, const std::string &content,
+                             const Color &content_color)
+                     {
+                       const auto prefix{name.empty() ? std::string{} : name + ": "};
+                       auto parts{wrap(prefix + content, talk_width - 6 - indentation)};
+                       for (std::size_t index{}; index < parts.size(); ++index)
+                       {
+                         const auto &part{parts.at(index)};
+                         if (index > 0)
+                           rows.push_back(text(std::string(3 + indentation, ' ') + part) | color(content_color));
+                         else
+                         {
+                           const auto split{std::min(prefix.size(), part.size())};
+                           rows.push_back(hbox({text("   "), text(part.substr(0, split)) | bold | color(name_color),
+                                                text(part.substr(split)) | color(content_color)}));
+                         }
+                       }
+                     }};
+      for (const auto &line : state.lines)
+        if (line.user == "lichess")
+          add("", faint_color(), line.text, faint_color());
+        else
+          add(speaker_name(line), is_from_opponent(line) ? accent_color() : text_color(), line.text, text_color());
+      for (const auto &content : state.outgoing) add(overview->account->username, faint_color(), content, faint_color());
+      return rows;
+    }
+
+    Element render_talk() const
+    {
+      const auto state{talks.snapshot()};
+      auto lines{talk_rows()};
+      const auto height{talk_height()};
+      const auto count{static_cast<int>(lines.size())};
+      const auto last{count - std::clamp(talk_scroll, 0, std::max(count - height, 0))};
+      Elements rows{};
+      if (lines.empty()) rows.push_back(faint(state.is_loaded ? "   No messages yet" : "   Loading"));
+      for (auto index{std::max(last - height, 0)}; index < last; ++index)
+        rows.push_back(std::move(lines.at(static_cast<std::size_t>(index))));
+      while (static_cast<int>(rows.size()) < height) rows.push_back(text(""));
+      rows.push_back(text(""));
+      if (game.opponent().is_anonymous)
+      {
+        rows.push_back(faint("   Lichess does not show apps what anonymous players write."));
+        rows.push_back(text(""));
+      }
+      for (const auto &part : wrap(talk_text + "_", talk_width - 6))
+        rows.push_back(hbox({text("   " + part) | bold, filler()}) | bgcolor(selection_color()));
+      const auto size{message_size(talk_text)};
+      return popup(talk_width, text("Talk"), faint(format_player(game.opponent())),
+                   with_error(std::move(rows), state.send_error.empty() ? state.fetch_error : state.send_error),
+                   std::string{"Enter sends"} +
+                     (size + 20 > longest_message ? std::format("   {} left", longest_message - size) : ""));
+    }
+
     Element render_token() const
     {
       constexpr int width{60};
@@ -2646,6 +2877,24 @@ namespace
     std::size_t solved_moves{};
     std::optional<clock::time_point> reply_at{};
 
+    // The game whose chat is followed, or empty if the one on the board has none.
+    std::string talk_id{};
+    std::string talk_text{};
+    // How many rows are below those that are shown.
+    int talk_scroll{};
+    // How many lines of the chat have been read, and have been shown outside of it.
+    struct talk_position
+    {
+      std::size_t read{};
+      std::size_t announced{};
+    };
+    std::map<std::string, talk_position> talk_progress{};
+    bool has_unread{};
+    // How many messages the game had reported when the chat was last fetched because of that.
+    int known_chat_count{};
+    std::string talk_notice{};
+    std::optional<clock::time_point> talk_notice_until{};
+
     session::live_game::status live_status{};
     // A move that has been sent, but not yet confirmed by Lichess, and the number of moves that came before it.
     std::optional<position> pending_move{};
@@ -2669,6 +2918,7 @@ namespace
     session::inviter computer_games;
     session::puzzler puzzles;
     session::live_game live;
+    session::talker talks;
     session::action_sender actions;
     ticker ticks;
   };

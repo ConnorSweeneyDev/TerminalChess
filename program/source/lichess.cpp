@@ -60,14 +60,16 @@ namespace
   {
     const auto level{get_integer(object, "aiLevel")};
     const auto fallback{level > 0 ? "Stockfish level " + std::to_string(level) : std::string{"Anonymous"}};
-    return {get_string(get_object(object, "user"), "name", fallback), get_integer(object, "rating")};
+    const auto name{get_string(get_object(object, "user"), "name", fallback)};
+    return {name, get_integer(object, "rating"), level, level == 0 && !object.contains("user")};
   }
 
   lichess::player parse_streamed_player(const json &object)
   {
     const auto level{get_integer(object, "aiLevel")};
     const auto fallback{level > 0 ? "Stockfish level " + std::to_string(level) : std::string{"Anonymous"}};
-    return {get_string(object, "name", fallback), get_integer(object, "rating")};
+    return {get_string(object, "name", fallback), get_integer(object, "rating"), level,
+            level == 0 && get_string(object, "id").empty()};
   }
 
   lichess::challenge parse_challenge(const json &object)
@@ -84,14 +86,24 @@ namespace
     if (get_string(time_control, "type") == "clock") result.limit = get_integer(time_control, "limit");
     result.increment = get_integer(time_control, "increment");
     result.is_rated = get_boolean(object, "rated");
+    result.rematch_of = get_string(object, "rematchOf");
     return result;
   }
 
+  // Everything but the color, which is not sent in the same way everywhere.
   std::string format_options(const lichess::seek &options)
   {
-    return "rated=" + std::string{options.is_rated ? "true" : "false"} +
-           "&clock.limit=" + std::to_string(options.minutes * 60) +
-           "&clock.increment=" + std::to_string(options.increment);
+    std::string result{"rated=" + std::string{options.is_rated ? "true" : "false"}};
+    if (options.limit)
+      result += "&clock.limit=" + std::to_string(*options.limit) +
+                "&clock.increment=" + std::to_string(options.increment);
+    else if (options.days > 0)
+      result += "&days=" + std::to_string(options.days);
+    if (options.fen.empty()) return result;
+    result += "&variant=fromPosition&fen=";
+    // Nothing else in a FEN has a meaning in forms.
+    for (const auto character : options.fen) result += character == ' ' ? std::string{"%20"} : std::string{character};
+    return result;
   }
 
   lichess::game_state parse_state(const json &object)
@@ -211,6 +223,7 @@ namespace lichess
         result.limit = get_integer(time_control, "initial");
         result.increment = get_integer(time_control, "increment");
       }
+      result.days = get_integer(item, "daysPerTurn");
       result.is_rated = get_boolean(item, "rated");
       const auto players{get_object(item, "players")};
       result.white = parse_player(get_object(players, "white"));
@@ -243,6 +256,15 @@ namespace lichess
          });
   }
 
+  std::vector<challenge> client::fetch_challenges(const std::atomic<bool> &cancelled) const
+  {
+    const auto data{json::parse(send("/api/challenge", "application/json", cancelled))};
+    std::vector<challenge> results{};
+    for (const auto *const direction : {"in", "out"})
+      for (const auto &item : data.at(direction)) results.push_back(parse_challenge(item));
+    return results;
+  }
+
   void client::stream_game(const std::string &id, const std::string &username,
                            const std::function<void(const game_update &)> &on_update,
                            const std::atomic<bool> &cancelled) const
@@ -260,6 +282,14 @@ namespace lichess
              details.speed = get_string(event, "speed");
              details.variant = get_string(get_object(event, "variant"), "key", "standard");
              details.created_at = get_long(event, "createdAt");
+             // Unlike everywhere else, these are in milliseconds.
+             if (const auto time_control{get_object(event, "clock")}; !time_control.empty())
+             {
+               details.limit = get_integer(time_control, "initial") / 1000;
+               details.increment = get_integer(time_control, "increment") / 1000;
+             }
+             details.days = get_integer(event, "daysPerTurn");
+             details.is_rated = get_boolean(event, "rated");
              details.white = parse_streamed_player(get_object(event, "white"));
              details.black = parse_streamed_player(get_object(event, "black"));
              details.user_is_white = details.white.name == username;
@@ -281,7 +311,7 @@ namespace lichess
   void client::stream_seek(const seek &options, const std::atomic<bool> &cancelled) const
   {
     send("/api/board/seek", "application/x-ndjson", cancelled,
-         "rated=" + std::string{options.is_rated ? "true" : "false"} + "&time=" + std::to_string(options.minutes) +
+         "rated=" + std::string{options.is_rated ? "true" : "false"} + "&time=" + std::to_string(options.limit.value_or(0) / 60) +
            "&increment=" + std::to_string(options.increment),
          [](const std::string &) {});
   }
@@ -299,11 +329,12 @@ namespace lichess
          "");
   }
 
-  std::string client::start_computer_game(const int level, const std::string &color,
+  std::string client::start_computer_game(const int level, const seek &options,
                                           const std::atomic<bool> &cancelled) const
   {
     const auto data{json::parse(send("/api/challenge/ai", "application/json", cancelled,
-                                     "level=" + std::to_string(level) + "&color=" + color))};
+                                     format_options(options) + "&level=" + std::to_string(level) +
+                                       (options.color.empty() ? "" : "&color=" + options.color)))};
     return get_string(data, "id");
   }
 

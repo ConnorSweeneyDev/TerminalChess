@@ -133,6 +133,9 @@ namespace session
 
   private:
     void work();
+    // Lichess does not report challenges that expire because the challenger left, or that return along with them, so this
+    // regularly fetches those that are open.
+    void check();
 
     const lichess::client &client;
     std::function<void()> on_change{};
@@ -143,7 +146,10 @@ namespace session
     std::condition_variable wake{};
     std::vector<std::pair<std::string, bool>> events{};
     std::vector<lichess::challenge> open_challenges{};
+    // Increases whenever the challenges change, after which a list that was requested earlier is out of date.
+    std::uint64_t revision{};
     std::thread worker{};
+    std::thread checker{};
   };
 
   // Looks for an opponent.
@@ -200,6 +206,10 @@ namespace session
       bool has_started{};
       // The user who has yet to answer a challenge that was sent from here.
       std::string challenged{};
+      // What an invite or a challenge that was created here is for.
+      lichess::seek options{};
+      // Whether the error is only that a user did not accept a challenge.
+      bool is_turned_down{};
 
       bool is_waiting() const { return !id.empty() && !is_busy; }
     };
@@ -218,9 +228,12 @@ namespace session
     void join(const std::string &id, const std::string &color);
     void challenge(const std::string &username, const lichess::seek &options);
     void decline(const std::string &id);
-    void play_computer(const int level, const std::string &color);
+    void play_computer(const int level, const lichess::seek &options);
     // Withdraws an invite or a challenge that was created here, or stops waiting for one that was joined.
     void cancel();
+    // Withdraws an invite or a challenge that was created here, and accepts another challenge in its place. If the first
+    // one turns out to have been accepted already, that is the one that counts.
+    void exchange_for(const std::string &id);
     // Has to be called once the game has started.
     void finish();
     status snapshot() const;
@@ -238,6 +251,8 @@ namespace session
     // Stops waiting for the answer to a challenge.
     std::atomic<bool> cancelled{};
     bool is_withdrawing{};
+    // Whether the request that is wanted takes the place of the challenge that is being withdrawn.
+    bool is_exchanging{};
     // Whether the thread is done, and whether it has used up the time that it had for that.
     bool has_stopped{};
     std::atomic<bool> is_overdue{};

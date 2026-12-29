@@ -29,10 +29,15 @@ a pawn and `B` a bishop. Left, Right, Home and End step through the moves.
 | Ctrl+E | Toggle the live engine, which shows the best lines on the current board |
 | Ctrl+A | Analyse all moves that have been played so far |
 | Ctrl+R twice | Resign, or abort before both sides have moved |
+| Ctrl+R | Ask for or accept a rematch, when there is a finished game on the board |
 | Ctrl+D | Offer or accept a draw |
 | Ctrl+Q | Quit |
 
+The bottom of the screen lists the keys that can be used at the moment, all of which also work while a panel is open.
 Panels close with Esc or the key that opened them. When an opponent has left for long enough, Enter claims the win.
+
+There is a `*` after Games when there are ongoing games other than the one on the board, and after Live when there are
+challenges to answer.
 
 The analysis of a game spends between 0.25 and 300 seconds on each move, where longer is more accurate. It shows the
 accuracy, average centipawn loss and bad moves of both players, and marks inaccuracies (`?!`), mistakes (`?`) and
@@ -42,6 +47,11 @@ results differ slightly as the evaluations are not the same. Closing its panel l
 Lichess only pairs apps with strangers for games of 8 minutes or longer, and lets them play invited games of 3 minutes
 or longer, counting 40 seconds per second of increment. The time control and mode start out as those of the last game
 that could have been started from here, or 10+5 rated if there is none.
+
+A rematch has the same settings as the game on the board, with the sides swapped. The opponent gets a challenge, or if
+they have already sent one for a rematch, it is accepted. If both ask at the same time, the game starts by itself.
+Anonymous opponents cannot be challenged, so there is a link to send to them instead. Games that are too fast for apps
+cannot be rematched.
 
 Puzzles come from Lichess, and update the puzzle rating of the account unless they are casual. As over there, only the
 first attempt counts. Ctrl+R twice gives up and shows the solution, and Enter continues with the next puzzle.

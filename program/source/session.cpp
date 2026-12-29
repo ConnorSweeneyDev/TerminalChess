@@ -327,6 +327,7 @@ namespace session
     : client{lichess_client}, on_change{std::move(on_change_callback)}
   {
     worker = std::thread{[this] { work(); }};
+    checker = std::thread{[this] { check(); }};
   }
 
   event_listener::~event_listener()
@@ -336,8 +337,9 @@ namespace session
       stopping = true;
       cancelled = true;
     }
-    wake.notify_one();
+    wake.notify_all();
     worker.join();
+    checker.join();
   }
 
   void event_listener::restart()
@@ -345,8 +347,9 @@ namespace session
     {
       const std::scoped_lock lock{mutex};
       cancelled = true;
+      ++revision;
     }
-    wake.notify_one();
+    wake.notify_all();
   }
 
   std::vector<std::pair<std::string, bool>> event_listener::take()
@@ -365,6 +368,42 @@ namespace session
   {
     const std::scoped_lock lock{mutex};
     std::erase_if(open_challenges, [&id](const auto &challenge) { return challenge.id == id; });
+    ++revision;
+  }
+
+  void event_listener::check()
+  {
+    std::chrono::seconds delay{poll_interval};
+    while (true)
+    {
+      std::uint64_t requested_revision{};
+      {
+        std::unique_lock lock{mutex};
+        if (wake.wait_for(lock, delay, [this] { return stopping.load(); })) return;
+        requested_revision = revision;
+      }
+      delay = poll_interval;
+      try
+      {
+        auto latest{client.fetch_challenges(stopping)};
+        {
+          const std::scoped_lock lock{mutex};
+          if (revision != requested_revision ||
+              std::ranges::equal(latest, open_challenges, {}, &lichess::challenge::id, &lichess::challenge::id))
+            continue;
+          open_challenges = std::move(latest);
+        }
+        on_change();
+      }
+      catch (const lichess::rate_limited &)
+      {
+        delay = rate_limit_interval;
+      }
+      catch (const std::exception &)
+      {
+        // What is known is good enough until the next time.
+      }
+    }
   }
 
   void event_listener::work()
@@ -377,6 +416,7 @@ namespace session
         cancelled = false;
         // Lichess repeats those that are still open.
         open_challenges.clear();
+        ++revision;
       }
       std::chrono::seconds delay{retry_interval};
       try
@@ -388,6 +428,7 @@ namespace session
               const std::scoped_lock lock{mutex};
               events.emplace_back(id, is_start);
               std::erase_if(open_challenges, [&id](const auto &challenge) { return challenge.id == id; });
+              ++revision;
             }
             on_change();
           },
@@ -397,6 +438,7 @@ namespace session
               const std::scoped_lock lock{mutex};
               std::erase_if(open_challenges, [&challenge](const auto &other) { return other.id == challenge.id; });
               if (is_open) open_challenges.push_back(challenge);
+              ++revision;
             }
             on_change();
           },
@@ -518,8 +560,8 @@ namespace session
           {
             const auto invite{client.create_invite(options, stopping)};
             // An invite needs two players, and this is one of them.
-            client.join_invite(invite.id, {}, stopping);
-            return status{invite.id, invite.url, false, {}, false, {}};
+            client.join_invite(invite.id, options.color, stopping);
+            return status{invite.id, invite.url, false, {}, false, {}, options};
           });
   }
 
@@ -557,7 +599,7 @@ namespace session
         id = created_id;
         {
           const std::scoped_lock lock{mutex};
-          if (generation == running_generation) state = {id, {}, false, {}, false, username};
+          if (generation == running_generation) state = {id, {}, false, {}, false, username, options};
         }
         on_change();
       },
@@ -577,13 +619,14 @@ namespace session
     // The game starts by itself from here.
     if (answer == "accepted") return {id, {}, false, {}, false, {}};
     if (is_withdrawn || cancelled) return {};
-    return {{}, {}, false, username + (answer == "declined" ? " declined the challenge" : " did not answer"), false, {}};
+    return {{}, {}, false, username + (answer == "declined" ? " declined the challenge" : " did not answer"), false, {}, {},
+            true};
   }
 
-  void inviter::play_computer(const int level, const std::string &color)
+  void inviter::play_computer(const int level, const lichess::seek &options)
   {
-    begin({}, [this, level, color]
-          { return status{client.start_computer_game(level, color, stopping), {}, false, {}, true, {}}; });
+    begin({}, [this, level, options]
+          { return status{client.start_computer_game(level, options, stopping), {}, false, {}, true, {}}; });
   }
 
   void inviter::cancel()
@@ -611,10 +654,41 @@ namespace session
             });
   }
 
+  void inviter::exchange_for(const std::string &id)
+  {
+    const auto current{snapshot()};
+    if (!current.is_waiting()) return;
+    const auto accept{[this, id]
+                      {
+                        client.join_invite(id, {}, stopping);
+                        return status{id, {}, false, {}, false, {}};
+                      }};
+    if (!current.url.empty())
+    {
+      begin(id,
+            [this, accept, previous_id = current.id]
+            {
+              client.cancel_invite(previous_id, stopping);
+              return accept();
+            });
+      return;
+    }
+    // The request that is waiting for the answer has to withdraw the challenge before this one can begin.
+    const std::scoped_lock lock{mutex};
+    if (state.challenged.empty() || wanted) return;
+    wanted = accept;
+    wanted_generation = ++generation;
+    state = {id, {}, true, {}, false, {}};
+    is_exchanging = true;
+    is_withdrawing = true;
+    cancelled = true;
+  }
+
   void inviter::finish()
   {
     const std::scoped_lock lock{mutex};
     state = {};
+    is_exchanging = false;
     ++generation;
     // Withdrawing a challenge after it was accepted would abort the game.
     is_withdrawing = false;
@@ -656,6 +730,7 @@ namespace session
         next = std::exchange(wanted, {});
         running_generation = wanted_generation;
         is_withdrawing = false;
+        is_exchanging = false;
         cancelled = false;
       }
       status result{};
@@ -671,6 +746,13 @@ namespace session
         const std::scoped_lock lock{mutex};
         // Otherwise the game has already started.
         if (generation == running_generation) state = result;
+        // The challenge was accepted before it could be withdrawn, and one game is enough.
+        else if (is_exchanging && !result.id.empty())
+        {
+          wanted = {};
+          is_exchanging = false;
+          state = result;
+        }
       }
       on_change();
     }

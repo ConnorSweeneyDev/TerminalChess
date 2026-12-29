@@ -201,8 +201,8 @@ namespace
                                            return game.variant == "standard" && game.limit && *game.limit % 60 == 0 &&
                                                   *game.limit + game.increment * 40 >= 180;
                                          })};
-    if (last == games.end()) return {10, 5, true, {}};
-    return {*last->limit / 60, last->increment, last->is_rated, {}};
+    if (last == games.end()) return {600, 5, true};
+    return {*last->limit, last->increment, last->is_rated};
   }
 
   // Stockfish can imitate anything in between as well, but choosing from every number would take forever. The last one is
@@ -305,18 +305,30 @@ namespace
     std::ranges::transform(id, id.begin(), [](const unsigned char character)
                            { return static_cast<char>(std::tolower(character)); });
     return std::format("https://lichess.org/?user={}&variant=standard&gameMode={}&minutesPerSide={}&increment={}#friend",
-                       id, options.is_rated ? "rated" : "casual", options.minutes, options.increment);
+                       id, options.is_rated ? "rated" : "casual", options.limit.value_or(0) / 60, options.increment);
   }
 
   // Lichess only lets apps play games that it calls blitz or slower.
-  bool is_playable(const lichess::challenge &challenge)
-  { return is_supported_variant(challenge.variant) && challenge.speed != "ultraBullet" && challenge.speed != "bullet"; }
+  bool is_playable(const std::string &variant, const std::string &speed)
+  { return is_supported_variant(variant) && speed != "ultraBullet" && speed != "bullet"; }
+  bool is_playable(const lichess::challenge &challenge) { return is_playable(challenge.variant, challenge.speed); }
+
+  std::string describe_time(const std::optional<int> &limit, const int increment)
+  {
+    return !limit             ? "without a clock"
+           : *limit % 60 == 0 ? std::format("{}+{}", *limit / 60, increment)
+                              : std::format("{}s+{}", *limit, increment);
+  }
+
+  std::string describe_seek(const lichess::seek &options)
+  {
+    return describe_time(options.limit, options.increment) + (options.is_rated ? " rated" : " casual") +
+           (options.color.empty() ? "" : " as " + options.color);
+  }
 
   std::string describe_challenge(const lichess::challenge &challenge)
   {
-    const std::string time{!challenge.limit            ? "without a clock"
-                           : *challenge.limit % 60 == 0 ? std::format("{}+{}", *challenge.limit / 60, challenge.increment)
-                                                        : std::format("{}s+{}", *challenge.limit, challenge.increment)};
+    const auto time{describe_time(challenge.limit, challenge.increment)};
     // The challenger chooses for both.
     const std::string side{challenge.color == "white"   ? " as black"
                            : challenge.color == "black" ? " as white"
@@ -356,6 +368,16 @@ namespace
     }
     return balance;
   }
+
+  // Something to say about what just happened.
+  struct announcement
+  {
+    std::string content{};
+    bool is_error{};
+
+    bool empty() const { return content.empty(); }
+    Element draw() const { return text(" " + content) | color(is_error ? loss_color() : accent_color()); }
+  };
 
   // What Lichess calls something, and what to show for it.
   struct choice
@@ -486,6 +508,10 @@ namespace
       game_reviewer.cancel();
       is_puzzle_wanted = false;
       reply_at.reset();
+      // Confirming only makes sense for the game that it was asked for.
+      resign_requested_at = {};
+      // The analysis is gone, so its panel can only be about the next one.
+      is_choosing_review = true;
     }
 
     void reset_board()
@@ -534,12 +560,16 @@ namespace
 
     void start_practice()
     {
+      start_practice(practice_elos.at(practice_elo),
+                     practice_side == side::random ? std::random_device{}() % 2 == 0 : practice_side == side::white);
+    }
+
+    void start_practice(const std::optional<int> elo, const bool user_is_white)
+    {
       reset_board();
       shown = source::practice;
       game.variant = "standard";
-      game.user_is_white =
-        practice_side == side::random ? std::random_device{}() % 2 == 0 : practice_side == side::white;
-      const auto &elo{practice_elos.at(practice_elo)};
+      game.user_is_white = user_is_white;
       (game.user_is_white ? game.white : game.black).name = overview->account ? overview->account->username : "You";
       (game.user_is_white ? game.black : game.white) = {"Stockfish", elo.value_or(0)};
       is_flipped = !game.user_is_white;
@@ -601,12 +631,12 @@ namespace
       if (positions.size() != next.moves.size() + 1 || next.solution.empty() ||
           replay_uci(positions.back().fen, next.solution).size() != next.solution.size() + 1)
       {
-        message = "Lichess sent a puzzle that could not be understood";
+        message = {"Lichess sent a puzzle that could not be understood", true};
         return;
       }
       leave();
       opened = panel::none;
-      message.clear();
+      message = {};
       shown = source::puzzle;
       puzzle = next;
       puzzle_theme = puzzle_themes().at(theme_index).key;
@@ -661,7 +691,7 @@ namespace
       const auto is_mate{find_ending({{move.fen, {}, {}}}) == "mate"};
       if (move.fen != expected.fen && !is_mate)
       {
-        message = move.san + " is not the move, try again or press ^R for the solution";
+        message = {move.san + " is not the move, try again or press ^Resign for the solution", true};
         if (!is_puzzle_failed) submit_puzzle(false);
         is_puzzle_failed = true;
         return;
@@ -736,8 +766,10 @@ namespace
       events.restart();
       needs_token = false;
       if (opened == panel::token) close();
-      message = save_access_token(*token) ? "Connected to Lichess"
-                                          : "Connected, but the token could not be saved for next time";
+      if (save_access_token(*token))
+        message = {"Connected to Lichess"};
+      else
+        message = {"Connected, but the token could not be saved for next time", true};
     }
 
     void receive()
@@ -756,7 +788,7 @@ namespace
         if (is_form_untouched)
         {
           const auto last{find_last_played(*overview->finished)};
-          time_text = std::format("{}+{}", last.minutes, last.increment);
+          time_text = describe_time(last.limit, last.increment);
           is_rated = last.is_rated;
         }
         for (std::size_t index{}; index < game_count(); ++index)
@@ -769,23 +801,27 @@ namespace
         if (has_started) start_expected(id);
       }
       receive_challenges();
+      settle_rematch();
       // In case the event was missed.
       if (const auto id{invites.snapshot().id};
           !id.empty() && std::ranges::find(overview->ongoing, id, &lichess::game::id) != overview->ongoing.end())
         start_expected(id);
       // Otherwise the panel shows it.
-      if (const auto error{invites.snapshot().error}; std::exchange(invite_error, error) != error && !error.empty() &&
-                                                      opened != panel::live)
-        message = error;
+      if (const auto invite{invites.snapshot()}; std::exchange(invite_error, invite.error) != invite.error &&
+                                                 !invite.error.empty() && opened != panel::live)
+        message = {invite.error, !invite.is_turned_down};
       if (const auto computer{computer_games.snapshot()}; computer.has_started)
       {
         computer_games.finish();
         account.check_ongoing();
         show_started(computer.id);
       }
+      if (const auto error{computer_games.snapshot().error};
+          std::exchange(computer_error, error) != error && !error.empty() && opened != panel::practice)
+        message = {error, true};
       if (const auto failure{actions.take_failure()})
       {
-        message = failure->error;
+        message = {failure->error, true};
         if (failure->action.starts_with("move/") && pending_move)
         {
           pending_move.reset();
@@ -816,11 +852,11 @@ namespace
       if (shown == source::live && game.id == id) return;
       if (shown == source::live && is_live_running())
       {
-        message = "Another game has started, find it in ^Games";
+        message = {"Another game has started, find it in ^Games"};
         return;
       }
       opened = panel::none;
-      message.clear();
+      message = {};
       lichess::game next{};
       next.id = id;
       show_live(next);
@@ -874,7 +910,7 @@ namespace
 
     void play(const position &move)
     {
-      message.clear();
+      message = {};
       if (shown == source::puzzle && !is_puzzle_over)
       {
         attempt(move);
@@ -900,13 +936,13 @@ namespace
         return;
       }
       if (shown != source::analysis && !is_supported_variant(game.variant))
-        message = "This variant is not supported";
+        message = {"This variant is not supported", true};
       else if (shown == source::live || shown == source::practice || (shown == source::puzzle && !is_puzzle_over))
       {
         if (shown == source::live && !is_live_running())
-          message = "Connecting to the game";
+          message = {"Connecting to the game"};
         else if (!is_user_turn())
-          message = "It is not your turn";
+          message = {"It is not your turn", true};
         else if (!moves.is_at_end())
         {
           moves.go_to_end();
@@ -915,7 +951,7 @@ namespace
       }
       // If the turn begins halfway through typing a move, the rest of it must not be taken for another move.
       const auto now{clock::now()};
-      if (message.empty() && now - refused_at < refusal_time) message = "Typed too early, try again";
+      if (message.empty() && now - refused_at < refusal_time) message = {"Typed too early, try again", true};
       if (!message.empty())
       {
         refused_at = now;
@@ -924,24 +960,31 @@ namespace
       if (const auto move{input.type(character)}) play(*move);
     }
 
+    // Also whether a puzzle can be given up.
+    bool can_resign() const
+    {
+      return shown == source::practice || (shown == source::puzzle && !is_puzzle_over) ||
+             (shown == source::live && is_live_running());
+    }
+
     void resign()
     {
+      if (!can_resign()) return;
       const auto is_practice{shown == source::practice};
-      const auto is_puzzle{shown == source::puzzle && !is_puzzle_over};
+      const auto is_puzzle{shown == source::puzzle};
       if (is_puzzle && is_puzzle_failed)
       {
         give_up_puzzle();
         return;
       }
-      if (!is_practice && !is_puzzle && (shown != source::live || !is_live_running())) return;
       const auto now{clock::now()};
       const auto can_abort{!is_practice && !is_puzzle && live_status.state.moves.size() < 2};
       if (now - resign_requested_at > confirmation_time)
       {
         resign_requested_at = now;
-        message = std::format("Press ^R again to {}", is_puzzle   ? "give up and see the solution"
+        message = {std::format("Press ^Resign again to {}", is_puzzle   ? "give up and see the solution"
                                                       : can_abort ? "abort"
-                                                                  : "resign");
+                                                                  : "resign")};
         return;
       }
       resign_requested_at = {};
@@ -953,10 +996,124 @@ namespace
         actions.send(game.id, can_abort ? "abort" : "resign");
     }
 
+    // The challenge with which the opponent of the game on the board has already asked for a rematch.
+    const lichess::challenge *find_rematch_offer() const
+    { return shown == source::finished ? find_rematch_offer(game) : nullptr; }
+
+    const lichess::challenge *find_rematch_offer(const lichess::game &played) const
+    {
+      if (played.id.empty()) return nullptr;
+      const auto &opponent{played.opponent()};
+      // Only Lichess itself can mark a challenge as a rematch, so one from an app is recognised by what it is for.
+      const auto is_same{[&](const lichess::challenge &challenge)
+                         {
+                           return !opponent.is_anonymous && challenge.challenger.name == opponent.name &&
+                                  challenge.variant == played.variant && challenge.limit &&
+                                  challenge.limit == played.limit && challenge.increment == played.increment &&
+                                  challenge.is_rated == played.is_rated &&
+                                  challenge.color == (played.user_is_white ? "white" : "black");
+                         }};
+      const auto found{std::ranges::find_if(challenges, [&](const auto &challenge)
+                                            {
+                                              return is_playable(challenge) &&
+                                                     (challenge.rematch_of == played.id || is_same(challenge));
+                                            })};
+      return found == challenges.end() ? nullptr : &*found;
+    }
+
+    // Starts the rematch if both players have asked for it, instead of leaving them waiting for each other.
+    void settle_rematch()
+    {
+      if (!rematched) return;
+      const auto invite{invites.snapshot()};
+      if (!invite.is_busy && invite.id.empty()) rematched.reset();
+      // Until the challenge has an ID there is nothing to withdraw, and once it is accepted there is no reason to.
+      if (!rematched || !invite.is_waiting() || (invite.challenged.empty() && invite.url.empty())) return;
+      const auto *const offer{find_rematch_offer(*rematched)};
+      if (!offer) return;
+      // An app at the other end does the same, so both have to agree on which challenge to keep. Lichess only marks those
+      // from its website, which does not withdraw anything by itself.
+      if (offer->rematch_of != rematched->id && offer->id > invite.id) return;
+      rematched.reset();
+      invites.exchange_for(offer->id);
+    }
+
+    bool can_rematch() const
+    {
+      if (shown != source::finished || seeks.snapshot().is_active) return false;
+      // Only games against the built-in Stockfish have no ID.
+      if (game.id.empty()) return true;
+      if (needs_token) return false;
+      const auto is_idle{[](const session::inviter &inviter)
+                         {
+                           const auto state{inviter.snapshot()};
+                           return !state.is_busy && state.id.empty();
+                         }};
+      if (!is_idle(game.opponent().level > 0 ? computer_games : invites)) return false;
+      if (find_rematch_offer()) return true;
+      // Challenges allow less increment than seeks do.
+      constexpr int longest_increment{60};
+      return is_playable(game.variant, game.speed) && game.increment <= longest_increment;
+    }
+
+    // Asks for the same game with the sides swapped, as Lichess does.
+    void rematch()
+    {
+      if (!can_rematch()) return;
+      // The game can end right before a key press that was meant to confirm resigning it.
+      if (clock::now() - resign_requested_at <= confirmation_time)
+      {
+        resign_requested_at = {};
+        message = {"The game is already over, press ^Rematch again"};
+        return;
+      }
+      close();
+      // Failing for the same reason as last time is still news.
+      invite_error.clear();
+      computer_error.clear();
+      if (game.id.empty())
+      {
+        start_practice(active_elo, !game.user_is_white);
+        return;
+      }
+      if (const auto *const offer{find_rematch_offer()})
+      {
+        answer_challenge(*offer, true);
+        return;
+      }
+      const auto &opponent{game.opponent()};
+      lichess::seek options{game.limit, game.increment, game.is_rated, game.user_is_white ? "black" : "white", game.days,
+                            game.variant == "fromPosition" ? game.fen : std::string{}};
+      if (opponent.level > 0)
+        computer_games.play_computer(opponent.level, options);
+      else if (opponent.is_anonymous)
+      {
+        rematched = game;
+        // Nobody can be challenged without an account, but they can still open a link.
+        options.is_rated = false;
+        copied_link.clear();
+        invites.create(options);
+        open(panel::live);
+      }
+      else
+      {
+        rematched = game;
+        invites.challenge(opponent.name, options);
+      }
+    }
+
+    // Lichess ignores offers before both sides have moved, to its computer, and while there already is one.
+    bool can_draw() const
+    {
+      return shown == source::live && is_live_running() && live_status.state.moves.size() >= 2 &&
+             game.opponent().level == 0 &&
+             !(game.user_is_white ? live_status.state.white_offers_draw : live_status.state.black_offers_draw);
+    }
+
     void offer_draw()
     {
-      if (shown != source::live || !is_live_running()) return;
-      message = is_draw_offered() ? "Draw accepted" : "Draw offered";
+      if (!can_draw()) return;
+      message = {is_draw_offered() ? "Draw accepted" : "Draw offered"};
       actions.send(game.id, "draw/yes");
     }
 
@@ -983,7 +1140,7 @@ namespace
       else
       {
         is_form_untouched = false;
-        return lichess::seek{time_control->first, time_control->second, is_rated};
+        return lichess::seek{time_control->first * 60, time_control->second, is_rated};
       }
       return {};
     }
@@ -1224,6 +1381,7 @@ namespace
         close();
         return true;
       }
+      if (handle_control(event)) return true;
       switch (opened)
       {
         case panel::info:
@@ -1240,12 +1398,15 @@ namespace
       }
     }
 
-    bool handle_board(const Event &event)
+    // Those that are about the board, which work no matter what is in front of it.
+    bool handle_control(const Event &event)
     {
       if (event == Event::CtrlB)
         reset_board();
-      else if (event == Event::CtrlR)
+      else if (event == Event::CtrlR && can_resign())
         resign();
+      else if (event == Event::CtrlR)
+        rematch();
       else if (event == Event::CtrlD)
         offer_draw();
       else if (event == Event::CtrlF)
@@ -1255,7 +1416,14 @@ namespace
         is_engine_enabled = !is_engine_enabled;
         update_engine();
       }
-      else if (event == Event::ArrowLeft)
+      else
+        return false;
+      return true;
+    }
+
+    bool handle_board(const Event &event)
+    {
+      if (event == Event::ArrowLeft)
         navigate(&history::go_back);
       else if (event == Event::ArrowRight)
         navigate(&history::go_forward);
@@ -1405,9 +1573,9 @@ namespace
         practice_selected = std::min(practice_selected + 1, practice_row_count - 1);
       else if (event == Event::Return && is_practice_on_lichess)
         // The panel closes once the game has started.
-        computer_games.play_computer(practice_level, practice_side == side::random  ? "random"
-                                                     : practice_side == side::white ? "white"
-                                                                                    : "black");
+        computer_games.play_computer(practice_level, {{}, 0, false, practice_side == side::random  ? ""
+                                                                    : practice_side == side::white ? "white"
+                                                                                                   : "black"});
       else if (event == Event::Return)
       {
         close();
@@ -1617,49 +1785,56 @@ namespace
       })};
       auto page{vbox({filler(), std::move(content), filler(), render_controls(size.dimx)}) | color(text_color())};
       if (opened == panel::none) return page;
-      return dbox({std::move(page), render_panel()});
+      Elements layers{std::move(page), render_panel()};
+      // The panel can cover the status, but the controls still have something to say.
+      if (!message.empty())
+        layers.push_back(vbox({
+          filler(),
+          hbox({filler(), hbox({message.draw(), text(" ")}) | bgcolor(panel_color()) | clear_under,
+                filler()}),
+          text(""),
+        }));
+      return dbox(std::move(layers));
     }
 
     Element render_controls(const int available) const
     {
-      const auto is_live{shown == source::live && is_live_running()};
-      const auto is_practice{shown == source::practice};
-      const auto is_puzzle{shown == source::puzzle && !is_puzzle_over};
-      const auto is_board{opened == panel::none};
+      const auto has_other_games{std::ranges::any_of(overview->ongoing, [this](const auto &ongoing)
+                                                     { return ongoing.id != game.id; })};
+      // Only what can be used at the moment, and whether there is something waiting behind it.
       std::vector<std::pair<std::string, bool>> controls{
-        {"Info", true},
-        {"Games", true},
-        {"Live", true},
-        {"Puzzle", true},
-        {"Computer", true},
-        {"Analyse", true},
-        {"Board", is_board},
-        {"Flip", is_board},
-        {"Engine", is_board},
-        {"Resign", (is_live || is_practice || is_puzzle) && is_board},
-        {"Draw", is_live && is_board},
-        {"Quit", true},
+        {"Info", false},     {"Games", has_other_games}, {"Live", !challenges.empty()},
+        {"Puzzle", false},   {"Computer", false},        {"Analyse", false},
+        {"Board", false},    {"Flip", false},            {"Engine", false},
       };
+      if (can_resign()) controls.emplace_back("Resign", false);
+      if (can_draw()) controls.emplace_back("Draw", false);
+      if (can_rematch()) controls.emplace_back("Rematch", false);
+      controls.emplace_back("Quit", false);
       const auto measure{[&controls]
                          {
                            std::size_t total{};
-                           for (const auto &control : controls) total += control.first.size() + 1;
+                           for (const auto &[name, is_marked] : controls) total += name.size() + (is_marked ? 2 : 1);
                            return total;
                          }};
-      // Without enough room, those that do nothing at the moment are the first to go.
-      if (measure() + controls.size() > static_cast<std::size_t>(std::max(available, 0)))
-        std::erase_if(controls, [](const auto &control) { return !control.second; });
+      // Without enough room, the longest names lose their ends, since the first letter is what matters.
+      while (measure() + controls.size() - 1 > static_cast<std::size_t>(std::max(available, 0)))
+      {
+        auto &longest{std::ranges::max_element(controls, {}, [](const auto &control) { return control.first.size(); })
+                        ->first};
+        if (longest.size() == 1) break;
+        longest.pop_back();
+      }
       const auto width{measure()};
       const auto spare{std::max(available - static_cast<int>(width), 0) / static_cast<int>(controls.size())};
       const std::string gap(static_cast<std::size_t>(std::clamp(spare, 1, 3)), ' ');
       Elements parts{filler()};
-      for (const auto &[name, is_available] : controls)
+      for (const auto &[name, is_marked] : controls)
       {
         if (parts.size() > 1) parts.push_back(text(gap));
-        // Controls that do nothing at the moment fade into the background.
-        const auto rest{is_available ? Color::RGB(150, 150, 150) : Color::RGB(80, 80, 80)};
-        parts.push_back(text("^" + name.substr(0, 1)) | color(is_available ? accent_color() : rest));
-        parts.push_back(text(name.substr(1)) | color(rest));
+        parts.push_back(text("^" + name.substr(0, 1)) | color(accent_color()));
+        parts.push_back(text(name.substr(1)) | color(Color::RGB(150, 150, 150)));
+        if (is_marked) parts.push_back(text("*") | color(accent_color()));
       }
       parts.push_back(filler());
       return hbox(std::move(parts));
@@ -1701,9 +1876,11 @@ namespace
     // A single line for whatever needs attention, which is empty most of the time.
     Element render_status(const int width) const
     {
-      const auto notice{[](const std::string &content) { return text(" " + content) | color(accent_color()); }};
+      const auto notice{[](const std::string &content) { return announcement{content}.draw(); }};
+      const auto failure{[](const std::string &content) { return announcement{content, true}.draw(); }};
       const auto typed{" " + input.text()};
-      if (!message.empty()) return notice(message);
+      // In front of a panel, it is shown there instead.
+      if (!message.empty()) return opened == panel::none ? message.draw() : text("");
       if (!input.error().empty()) return hbox({text(typed + "  ") | bold, text(input.error()) | color(loss_color())});
       if (!input.text().empty())
       {
@@ -1711,26 +1888,32 @@ namespace
         return hbox({text(typed) | bold, faint("_ " + join_fitting(input.candidates(), space < 2 ? 0 : space - 2))});
       }
       if (shown != source::analysis && !is_supported_variant(game.variant) && !game.variant.empty())
-        return notice("The variant " + game.variant + " cannot be shown yet");
+        return failure("The variant " + game.variant + " cannot be shown yet");
       if (shown == source::live)
       {
-        if (!live_status.error.empty()) return notice(live_status.error);
+        if (!live_status.error.empty()) return failure(live_status.error);
         if (!live_status.details) return faint(" Connecting to the game");
         if (can_claim_victory()) return notice("Your opponent left, Enter claims the win");
-        if (is_draw_offered()) return notice("Your opponent offers a draw, ^D accepts");
+        if (is_draw_offered()) return notice("Your opponent offers a draw, ^Draw accepts");
         if (live_status.claim_at)
           return notice(std::format(
             "Your opponent left, you can claim the win in {}s",
             std::chrono::duration_cast<std::chrono::seconds>(*live_status.claim_at - clock::now()).count() + 1));
       }
       if (shown == source::practice && !is_user_turn()) return faint(" Stockfish is thinking");
+      if (const auto *const offer{can_rematch() ? find_rematch_offer() : nullptr})
+        return notice(offer->challenger.name + " wants a rematch, ^Rematch accepts");
       if (const auto state{game_reviewer.snapshot()}; state.is_running())
         return faint(std::format(" Analysing move {} of {}", std::max<std::size_t>(state.evaluated, 1) - 1,
                                  state.positions->size() - 1));
       if (shown == source::puzzle) return render_puzzle_status();
-      if (invites.snapshot().is_waiting()) return faint(" Waiting for your friend, ^L shows the invite");
+      const auto invite{invites.snapshot()};
+      if (invite.is_busy || computer_games.snapshot().is_busy) return faint(" Waiting for Lichess");
+      if (!invite.challenged.empty())
+        return faint(" Waiting for " + invite.challenged + " to accept, ^Live shows the challenge");
+      if (invite.is_waiting()) return faint(" Waiting for your friend, ^Live shows the invite");
       if (needs_token) return faint(" Not connected, ^Info connects to Lichess");
-      if (!overview->error.empty()) return faint(" " + overview->error);
+      if (!overview->error.empty()) return failure(overview->error);
       return text("");
     }
 
@@ -1740,7 +1923,7 @@ namespace
       if (!is_puzzle_over)
       {
         const std::string side{game.user_is_white ? "white" : "black"};
-        if (is_puzzle_failed) return faint(" Keep trying for " + side + ", or press ^R for the solution");
+        if (is_puzzle_failed) return faint(" Keep trying for " + side + ", or press ^Resign for the solution");
         return faint(" Find the best move for " + side);
       }
       if (is_puzzle_wanted && state.is_loading) return faint(" Loading the next puzzle");
@@ -1750,7 +1933,7 @@ namespace
       return hbox({
         text(is_puzzle_failed ? " Failed" : " Solved") | bold | color(is_puzzle_failed ? loss_color() : win_color()),
         text(rating),
-        faint(state.error.empty() ? "" : "  " + state.error),
+        text(state.error.empty() ? "" : "  " + state.error) | color(loss_color()),
         faint("  Enter for the next puzzle"),
       });
     }
@@ -1992,7 +2175,8 @@ namespace
       const auto &user{overview->account};
       if (!user)
         return popup(width, text("Account"), text(""),
-                     faint("   " + (overview->error.empty() ? "Connecting to Lichess" : overview->error)),
+                     overview->error.empty() ? faint("   Connecting to Lichess")
+                                             : text("   " + overview->error) | color(loss_color()),
                      "Backspace replaces the token");
       const auto shade{[](const int value) { return value < 0 ? loss_color() : value > 0 ? win_color() : faint_color(); }};
       Elements rows{};
@@ -2291,7 +2475,7 @@ namespace
         return show(time_text + (is_rated ? " rated" : " casual"), notice("Finding an opponent"), "Esc stops looking");
       if (invite.is_busy) return show("", faint("   Waiting for Lichess"), "");
       if (!invite.url.empty())
-        return popup(width, text("Live"), text(""),
+        return popup(width, text("Live"), faint(describe_seek(invite.options)),
                      vbox({
                        text("   " + invite.url) | bold,
                        text(""),
@@ -2299,12 +2483,14 @@ namespace
                        text(""),
                        notice(is_link_copied ? "Copied, now send it to your friend or let them scan it."
                                              : "Send this to your friend or let them scan it."),
-                       faint("   It starts when they open it, even with this closed."),
+                       // Only those for a rematch come with a side.
+                       faint(invite.options.color.empty() ? "   It starts when they open it, even with this closed."
+                                                          : "   They are anonymous, so only a link can reach them."),
                      }),
                      hbox({render_copy_hint("Enter copies again", is_link_copied_again),
                            faint("   Backspace withdraws")}));
       if (!invite.challenged.empty())
-        return show(time_text + (is_rated ? " rated" : " casual"),
+        return show(describe_seek(invite.options),
                     vbox({
                       notice("Waiting for " + invite.challenged + " to accept"),
                       faint("   It starts when they do, even with this closed."),
@@ -2390,8 +2576,8 @@ namespace
     bool is_flipped{};
     bool is_engine_enabled{};
     // Shown until the next key press.
-    std::string message{};
-    std::string previous_message{};
+    announcement message{};
+    announcement previous_message{};
     clock::time_point refused_at{};
 
     panel opened{panel::none};
@@ -2419,6 +2605,9 @@ namespace
     std::vector<lichess::challenge> challenges{};
     // The last error that was seen, to notice new ones.
     std::string invite_error{};
+    std::string computer_error{};
+    // The game that a rematch was asked for from here, until it starts or is withdrawn or declined.
+    std::optional<lichess::game> rematched{};
     std::string form_error{};
     std::string copied_link{};
     bool is_link_copied{};

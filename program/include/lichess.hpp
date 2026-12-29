@@ -41,6 +41,10 @@ namespace lichess
   {
     std::string name{};
     int rating{};
+    // The level of the computer of Lichess, or zero for anyone else.
+    int level{};
+    // Whether they played without an account, in which case the name is only a placeholder.
+    bool is_anonymous{};
   };
 
   // What Lichess knows about the games of the user at one speed.
@@ -72,9 +76,12 @@ namespace lichess
     outcome result{outcome::ongoing};
     // Milliseconds since the Unix epoch.
     std::int64_t created_at{};
-    // Seconds, which are only there if the game has a clock. Only finished games have these and whether they were rated.
+    // Seconds, which are only there if the game has a clock. Listed ongoing games lack these and the next two until they
+    // are streamed.
     std::optional<int> limit{};
     int increment{};
+    // How long each move can take without a clock, or zero if that is unlimited.
+    int days{};
     bool is_rated{};
     // Finished games have an initial position and moves in SAN; ongoing games only have their current position.
     std::string fen{};
@@ -111,11 +118,16 @@ namespace lichess
 
   struct seek
   {
-    int minutes{};
+    // Seconds, which are only there if the game has a clock.
+    std::optional<int> limit{};
     int increment{};
     bool is_rated{};
-    // What to play as when challenging a user, "white" or "black", or empty for either.
+    // What to play as, "white" or "black", or empty for either. Seeks for a random opponent ignore this and what follows.
     std::string color{};
+    // How long each move can take without a clock, or zero if that is unlimited.
+    int days{};
+    // Where to start from, or empty for the usual position.
+    std::string fen{};
   };
 
   // An invitation that anyone with its link can accept.
@@ -142,6 +154,8 @@ namespace lichess
     std::optional<int> limit{};
     int increment{};
     bool is_rated{};
+    // The ID of the game that this is a rematch of, if Lichess knows it as one.
+    std::string rematch_of{};
   };
 
   struct puzzle
@@ -195,6 +209,8 @@ namespace lichess
     void stream_events(const std::function<void(const std::string &, bool)> &on_game,
                        const std::function<void(const challenge &, bool)> &on_challenge,
                        const std::atomic<bool> &cancelled) const;
+    // Fetches the challenges by and to the user that can still be answered, from oldest to newest in both cases.
+    std::vector<challenge> fetch_challenges(const std::atomic<bool> &cancelled) const;
     void stream_game(const std::string &id, const std::string &username,
                      const std::function<void(const game_update &)> &on_update,
                      const std::atomic<bool> &cancelled) const;
@@ -206,9 +222,8 @@ namespace lichess
     // Joins an invite, as "white" or "black" or whatever is left if the color is empty. The game starts once both
     // players have done so.
     void join_invite(const std::string &id, const std::string &color, const std::atomic<bool> &cancelled) const;
-    // Starts a game without a clock against the computer of Lichess, which has levels from 1 to 8, and returns its ID. The
-    // color is "white", "black" or "random".
-    std::string start_computer_game(const int level, const std::string &color,
+    // Starts a casual game against the computer of Lichess, which has levels from 1 to 8, and returns its ID.
+    std::string start_computer_game(const int level, const seek &options,
                                     const std::atomic<bool> &cancelled) const;
     void cancel_invite(const std::string &id, const std::atomic<bool> &cancelled) const;
     // Challenges a user and waits for their answer, which is "accepted", "declined" or "canceled", or empty if the wait

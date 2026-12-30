@@ -1,6 +1,8 @@
 # TerminalChess
 A terminal client for [Lichess](https://lichess.org) with [Stockfish](https://stockfishchess.org) built in.
 
+https://github.com/user-attachments/assets/94d041a7-c8ec-4561-8892-71604c91a38e
+
 ## Requirements
 - Windows, with an environment that has access to `cl`, `link` and `lib`. Linux is configured but untested.
 - A CPU with AVX2 support.
